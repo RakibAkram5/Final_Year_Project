@@ -132,6 +132,42 @@ describeWithDatabase('Admin AI Insights API', () => {
     }
   });
 
+  it('lists exactly the students behind each recommended action, with the facts it is based on', async () => {
+    notReady();
+    await prisma.parentStudent.upsert({
+      where: { parentId_studentId: { parentId: T.parent.user.id, studentId: T.student.user.id } },
+      create: { parentId: T.parent.user.id, studentId: T.student.user.id }, update: {},
+    });
+    const dash = (await api('get', '/admin/ml/insights?refresh=1', T.tokens.admin)).body.data;
+    const list = (id) => api('get', `/admin/ml/insights/students?recommendation=${encodeURIComponent(id)}`, T.tokens.admin);
+    for (const rec of dash.recommendations) {
+      const r = await list(rec.id);
+      expect(r.statusCode).toBe(200);
+      expect(r.body.data.recommendation).toMatchObject({ id: rec.id, title: rec.title, count: rec.count });
+      expect(r.body.data.total).toBe(rec.count);
+      expect(r.body.data.items.map((i) => i.studentId)).toEqual(rec.students.map((s) => s.studentId));
+      expect(r.body.data.items[0].focus.reason).toBe(rec.students[0].detail);
+    }
+    const att = (await list('attendance')).body.data.items[0].focus;
+    expect(att.attendance).toMatchObject({ pct: 40, absent: 6 });
+    expect(att.parents).toEqual([expect.objectContaining({ name: T.parent.user.fullName, email: T.parent.user.email })]);
+    const fees = (await list('fees_overdue')).body.data.items[0].focus;
+    expect(fees.challans).toEqual([expect.objectContaining({ amount: 4000, status: 'OVERDUE' })]);
+    expect(fees.fees).toMatchObject({ overdue_amount: 4000 });
+    const physics = (await list('subject:Physics')).body.data.items[0].focus;
+    expect(physics.subject).toMatchObject({ subject: 'Physics', average: 49 });
+    expect(physics.recent_marks.map((m) => m.percentage)).toEqual([62, 50, 35]);
+    expect((await list('declining')).body.data.items[0].focus.declines[0]).toMatchObject({ subject: 'Physics', from: 62, to: 35 });
+    // A recommendation that does not apply gives an empty list, not an error.
+    const none = await list('subject:Chemistry');
+    expect(none.statusCode).toBe(200);
+    expect(none.body.data).toMatchObject({ total: 0, items: [], recommendation: null, recommendation_id: 'subject:Chemistry' });
+    // Another academy cannot see this academy's students through a recommendation.
+    expect((await api('get', '/admin/ml/insights/students?recommendation=attendance', O.tokens.admin)).body.data.items
+      .map((i) => i.studentId)).not.toContain(T.student.user.id);
+    expect((await api('get', '/admin/ml/insights/students?recommendation=../../x', T.tokens.admin)).statusCode).toBe(400);
+  });
+
   it('returns one student\'s academic, attendance and fee history', async () => {
     notReady();
     const r = await api('get', `/admin/ml/insights/students/${T.student.user.id}`, T.tokens.admin);

@@ -347,7 +347,13 @@ function feeSummary(challans, now) {
 
 const studentRef = (p, detail) => ({ studentId: p.studentId, name: p.name, classLabel: p.classLabel, risk: p.risk, detail });
 
-function recommendations(profiles, subjects, models) {
+/**
+ * Every recommendation with the FULL ordered list of students behind it
+ * (`members`: [{ p, detail }]). The dashboard shows the first five; the
+ * recommendation drill-down (`/insights/students?recommendation=<id>`) lists
+ * them all, so both are computed by the same rules and always agree.
+ */
+function recommendationSpecs(profiles, subjects, models) {
   const out = [];
   const lowAttendance = profiles.filter((p) => p.concerns.some((c) => c.type === 'attendance'))
     .sort((a, b) => a.attendance.pct - b.attendance.pct);
@@ -356,18 +362,16 @@ function recommendations(profiles, subjects, models) {
       priority: lowAttendance.some((p) => p.attendance.pct < RULES.attendanceCritical) ? 'high' : 'medium',
       title: `Contact parents of ${lowAttendance.length} student${lowAttendance.length === 1 ? '' : 's'} with attendance below ${RULES.attendanceLow}%`,
       detail: `Based on attendance marked in the last ${RULES.attendanceWindowDays} days. Lowest: ${lowAttendance[0].name} (${pct(lowAttendance[0].attendance.pct)}).`,
-      count: lowAttendance.length,
-      students: lowAttendance.slice(0, 5).map((p) => studentRef(p, `Attendance ${pct(p.attendance.pct)} · ${p.attendance.absent} absences`)) });
+      members: lowAttendance.map((p) => ({ p, detail: `Attendance ${pct(p.attendance.pct)} · ${p.attendance.absent} absences` })) });
   }
   for (const s of subjects.list.filter((x) => x.below_pass > 0).sort((a, b) => b.below_pass - a.below_pass || a.average - b.average).slice(0, 2)) {
     const struggling = profiles.map((p) => ({ p, sub: p.subjects.find((x) => x.subject === s.subject) }))
       .filter(({ sub }) => sub && sub.average !== null && sub.average < RULES.pass)
       .sort((a, b) => a.sub.average - b.sub.average);
-    out.push({ id: `subject:${s.subject}`, category: 'academic', priority: s.needs_attention ? 'high' : 'medium',
+    out.push({ id: `subject:${s.subject}`, category: 'academic', subject: s.subject, priority: s.needs_attention ? 'high' : 'medium',
       title: `Arrange additional classes in ${s.subject}`,
       detail: `${struggling.length} student${struggling.length === 1 ? '' : 's'} average below ${RULES.pass}% in ${s.subject} (subject average ${pct(s.average)}).`,
-      count: struggling.length,
-      students: struggling.slice(0, 5).map(({ p, sub }) => studentRef(p, `${s.subject} average ${pct(sub.average)}`)) });
+      members: struggling.map(({ p, sub }) => ({ p, detail: `${s.subject} average ${pct(sub.average)}` })) });
   }
   const falling = profiles.filter((p) => p.declines.length)
     .sort((a, b) => Math.max(...b.declines.map((d) => d.from - d.to)) - Math.max(...a.declines.map((d) => d.from - d.to)));
@@ -375,8 +379,7 @@ function recommendations(profiles, subjects, models) {
     out.push({ id: 'declining', category: 'academic', priority: 'medium',
       title: `Review ${falling.length} student${falling.length === 1 ? '' : 's'} whose marks are falling`,
       detail: 'Marks fell in consecutive assessments or dropped sharply in at least one subject.',
-      count: falling.length,
-      students: falling.slice(0, 5).map((p) => studentRef(p, p.concerns.find((c) => c.type === 'decline').text)) });
+      members: falling.map((p) => ({ p, detail: p.concerns.find((c) => c.type === 'decline').text })) });
   }
   const overdue = profiles.filter((p) => p.fees.overdue_challans > 0).sort((a, b) => b.fees.overdue_amount - a.fees.overdue_amount);
   if (overdue.length) {
@@ -384,8 +387,7 @@ function recommendations(profiles, subjects, models) {
     out.push({ id: 'fees_overdue', category: 'fees', priority: 'medium',
       title: `Follow up on overdue fees from ${overdue.length} student${overdue.length === 1 ? '' : 's'}`,
       detail: `${money(amount)} is past its due date.`,
-      count: overdue.length,
-      students: overdue.slice(0, 5).map((p) => studentRef(p, `${money(p.fees.overdue_amount)} overdue`)) });
+      members: overdue.map((p) => ({ p, detail: `${money(p.fees.overdue_amount)} overdue` })) });
   }
   if (models.fee.active) {
     const flagged = profiles.filter((p) => p.fee_risk === 'High' && p.fees.overdue_challans === 0);
@@ -393,8 +395,7 @@ function recommendations(profiles, subjects, models) {
       out.push({ id: 'fee_risk', category: 'fees', priority: 'medium',
         title: `Send early fee reminders to ${flagged.length} student${flagged.length === 1 ? '' : 's'}`,
         detail: `The AI fee forecast flags a high chance of late payment on their open bill (${models.fee.reliability} reliability).`,
-        count: flagged.length,
-        students: flagged.slice(0, 5).map((p) => studentRef(p, `${money(p.fees.outstanding)} open`)) });
+        members: flagged.map((p) => ({ p, detail: `${money(p.fees.outstanding)} open` })) });
     }
   }
   if (models.academic.active) {
@@ -403,12 +404,33 @@ function recommendations(profiles, subjects, models) {
       out.push({ id: 'forecast', category: 'academic', priority: 'medium',
         title: `${forecastLow.length} student${forecastLow.length === 1 ? ' is' : 's are'} forecast to fall below ${RULES.pass}%`,
         detail: `Currently passing, but the AI forecast for their next assessment is below ${RULES.pass}% (${models.academic.reliability} reliability).`,
-        count: forecastLow.length,
-        students: forecastLow.slice(0, 5).map((p) => studentRef(p, `${p.forecast.subject}: about ${Math.round(p.forecast.predicted)}%`)) });
+        members: forecastLow.map((p) => ({ p, detail: `${p.forecast.subject}: about ${Math.round(p.forecast.predicted)}%` })) });
     }
   }
   const order = { high: 0, medium: 1 };
-  return out.sort((a, b) => order[a.priority] - order[b.priority] || b.count - a.count);
+  return out.sort((a, b) => order[a.priority] - order[b.priority] || b.members.length - a.members.length);
+}
+
+/** Card view of a recommendation (no member list). */
+const recommendationHeader = ({ members, ...rec }) => ({ ...rec, count: members.length });
+
+function recommendations(profiles, subjects, models) {
+  return recommendationSpecs(profiles, subjects, models).map((spec) => ({
+    ...recommendationHeader(spec),
+    students: spec.members.slice(0, 5).map(({ p, detail }) => studentRef(p, detail)),
+  }));
+}
+
+/**
+ * The recommendation with this id for the students in scope, with all of its
+ * members, or null when the recommendation no longer applies (e.g. the fees
+ * were paid since the dashboard loaded). Uses the same marks the dashboard
+ * uses, so the drill-down always matches the card.
+ */
+function recommendationMembers(id, { records, profiles, models }) {
+  const ids = new Set(profiles.map((p) => p.studentId));
+  const subjects = subjectAnalysis(records.marks.filter((m) => ids.has(m.studentId)));
+  return recommendationSpecs(profiles, subjects, models).find((r) => r.id === id) || null;
 }
 
 // ---------------------------------------------------------------------------
@@ -703,6 +725,6 @@ function answerQuestion(question, { dashboard, profiles, marks = [] }) {
 module.exports = {
   RULES, RISK_RULE, SUGGESTED_QUESTIONS,
   studentProfile, buildProfiles, buildDashboard, summarize, describeModel,
-  examComparison, monthlyTrend, classPerformance, subjectAnalysis, feeSummary, recommendations,
+  examComparison, monthlyTrend, classPerformance, subjectAnalysis, feeSummary, recommendations, recommendationMembers,
   detectIntent, answerQuestion, monthLabel, sectionLabel,
 };

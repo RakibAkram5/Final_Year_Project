@@ -127,6 +127,17 @@ describe('academy dashboard aggregates', () => {
     expect(ids).not.toContain('forecast');
   });
 
+  it('drills down to the full, identically ordered member list of each recommendation', () => {
+    for (const r of d.recommendations) {
+      const full = insights.recommendationMembers(r.id, { records, profiles, models });
+      expect(full).toMatchObject({ id: r.id, title: r.title, category: r.category });
+      expect(full.members).toHaveLength(r.count);
+      expect(full.members.slice(0, 5).map((m) => [m.p.studentId, m.detail])).toEqual(r.students.map((s) => [s.studentId, s.detail]));
+    }
+    expect(insights.recommendationMembers('subject:Urdu', { records, profiles, models })).toBeNull();
+    expect(insights.recommendationMembers('forecast', { records, profiles, models })).toBeNull();
+  });
+
   it('never exposes technical model metrics in the admin payload', () => {
     const json = JSON.stringify(d);
     for (const word of ['roc_auc', 'rmse', 'mae', 'r2', 'precision', 'recall', 'f1', 'confusion', 'version', 'probability']) {

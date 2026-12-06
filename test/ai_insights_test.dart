@@ -39,7 +39,23 @@ MockClient _backend(Map<String, dynamic> admin, List<http.BaseRequest> log,
     if (path == '/admin/ml/insights') {
       return _json(dashboard ?? _ins['dashboard'], dashboardStatus);
     }
-    if (path == '/admin/ml/insights/students') return _json(_ins['students']);
+    if (path == '/admin/ml/insights/students') {
+      final rec = request.url.queryParameters['recommendation'];
+      if (rec == null) return _json(_ins['students']);
+      final lists = _ins['recommendation_lists'] as Map;
+      return _json(lists[rec] ??
+          {
+            'items': [],
+            'page': 1,
+            'pageSize': 20,
+            'total': 0,
+            'totalPages': 1,
+            'counts': {},
+            'sections': [],
+            'recommendation_id': rec,
+            'recommendation': null,
+          });
+    }
     if (path.startsWith('/admin/ml/insights/students/')) {
       return _json(_ins['detail']);
     }
@@ -339,6 +355,137 @@ void main() {
         expect(find.text(action), findsOneWidget);
       }
       expect(find.byType(LineChart), findsOneWidget);
+    });
+  });
+
+  group('recommended actions open their students', () {
+    setUpAll(loadRealFonts);
+    final dash = Map<String, dynamic>.from(_ins['dashboard'] as Map);
+    final recs = (dash['recommendations'] as List)
+        .map(
+            (e) => Recommendation.fromJson(Map<String, dynamic>.from(e as Map)))
+        .toList();
+    final lists = _ins['recommendation_lists'] as Map;
+
+    Future<void> settle(WidgetTester tester, [int n = 8]) async {
+      for (var i = 0; i < n; i++) {
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+    }
+
+    void size(WidgetTester tester, Size s) {
+      tester.view.physicalSize = s;
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+    }
+
+    test('drill-down pages parse, with focus facts for every item', () {
+      for (final r in recs) {
+        final page = StudentRiskPage.fromJson(
+            Map<String, dynamic>.from(lists[r.id] as Map));
+        expect(page.recommendation?.id, r.id);
+        expect(page.total, r.count, reason: r.id);
+        expect(page.items.map((i) => i.studentId).take(r.students.length),
+            r.students.map((s) => s.studentId),
+            reason: r.id);
+        for (final item in page.items) {
+          expect(item.focus, isNotNull, reason: r.id);
+          expect(item.focus!.reason, isNotEmpty);
+        }
+      }
+    });
+
+    for (final size_ in const [Size(1366, 2600), Size(390, 2600)]) {
+      testWidgets(
+          'tapping each card opens its filtered list and back returns '
+          '(${size_.width.toInt()}px)', (tester) async {
+        size(tester, size_);
+        final log = <http.BaseRequest>[];
+        await http.runWithClient(() async {
+          final auth = await signedInAuth('admin@demo.taleemplus');
+          await tester.pumpWidget(await buildApp(tester,
+              home: const AdminAiPredictionScreen(), auth: auth));
+          await settle(tester, 10);
+          for (final r in recs) {
+            // Tap the card body (its explanation), not a student chip.
+            final target = find.text(r.detail);
+            await tester.ensureVisible(target);
+            await tester.pump();
+            await tester.tap(target);
+            await settle(tester);
+            final req = log.lastWhere(
+                (q) => q.url.path.endsWith('/admin/ml/insights/students'));
+            expect(req.url.queryParameters['recommendation'], r.id);
+            expect(find.byType(StudentRiskScreen), findsOneWidget);
+            expect(find.byType(RecommendationHeader), findsOneWidget);
+            expect(find.text('Recommended actions'), findsOneWidget);
+            expect(find.byType(RecommendationFocusPanel), findsWidgets,
+                reason: r.id);
+            expect(find.text(r.students.first.name), findsWidgets);
+            expect(tester.takeException(), isNull);
+            // Back to the dashboard (same as the browser/system back).
+            await tester.pageBack();
+            await settle(tester, 10);
+            expect(find.byType(StudentRiskScreen), findsNothing);
+            expect(find.text(r.detail), findsOneWidget);
+          }
+        }, () => _backend(admin, log));
+      });
+    }
+
+    testWidgets('each category shows the facts its action is based on',
+        (tester) async {
+      size(tester, const Size(1200, 4000));
+      final expected = <String, List<String>>{
+        'attendance': ['ATTENDANCE (LAST 90 DAYS)', 'PARENT CONTACT'],
+        'fees_overdue': [
+          'UNPAID FEE CHALLANS',
+          'PARENT CONTACT',
+          'Open unpaid fee challans'
+        ],
+        'fee_risk': ['UNPAID FEE CHALLANS', 'PARENT CONTACT'],
+        'declining': ['FALLING MARKS', 'ASSESSMENT HISTORY', 'ALL SUBJECTS'],
+        'forecast': ['AI FORECAST', 'RECENT RESULTS'],
+        'subject:Physics': ['PHYSICS', 'RECENT RESULTS', 'ALL SUBJECTS'],
+      };
+      final log = <http.BaseRequest>[];
+      for (final entry in expected.entries) {
+        final r = recs.firstWhere((x) => x.id == entry.key);
+        await http.runWithClient(() async {
+          final auth = await signedInAuth('admin@demo.taleemplus');
+          await tester.pumpWidget(await buildApp(tester,
+              home: StudentRiskScreen(key: ValueKey(r.id), recommendation: r),
+              auth: auth));
+          await settle(tester);
+        }, () => _backend(admin, log));
+        for (final text in entry.value) {
+          expect(find.text(text), findsWidgets, reason: '${r.id}: $text');
+        }
+        // Risk-group chips are replaced by the recommendation header.
+        expect(find.widgetWithText(ChoiceChip, 'All'), findsNothing);
+        expect(find.text(r.title), findsOneWidget);
+      }
+    });
+
+    testWidgets(
+        'shows a meaningful empty state when the action no longer applies',
+        (tester) async {
+      size(tester, const Size(1000, 1600));
+      final log = <http.BaseRequest>[];
+      const gone = Recommendation('subject:Urdu', 'academic', 'medium',
+          'Arrange additional classes in Urdu', '2 students below 50%.', 2, []);
+      await http.runWithClient(() async {
+        final auth = await signedInAuth('admin@demo.taleemplus');
+        await tester.pumpWidget(await buildApp(tester,
+            home: const StudentRiskScreen(recommendation: gone), auth: auth));
+        await settle(tester);
+      }, () => _backend(admin, log));
+      expect(
+          find.textContaining('This action no longer applies'), findsOneWidget);
+      expect(
+          find.text('No student meets this action any more.'), findsOneWidget);
+      expect(tester.takeException(), isNull);
     });
   });
 }
