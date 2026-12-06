@@ -1,191 +1,201 @@
 /**
- * Optional LLM-backed question generator for the exam-paper feature.
+ * AI exam-question generation on the shared provider layer (hfClient).
  *
- * This is the "optional AI" half of the hybrid generator: the Flutter app
- * always has a fully offline curriculum/source generator, and additionally
- * calls this service when the deployment has an AI key configured. When no key
- * is set, `isConfigured()` is false and the controller returns a 501 so the
- * client silently falls back to offline generation.
+ * The teacher's settings (class, subject, chapters, difficulty, how many MCQs /
+ * short / long questions and their marks) and optionally the text of an
+ * uploaded PDF/DOCX/image go in; validated question *items* come out. The app
+ * assembles the paper (sections, choices, totals) from them.
  *
- * Provider-agnostic: it speaks the OpenAI-compatible Chat Completions API, so
- * it works with the Vercel AI Gateway (default) or any compatible endpoint.
- * Everything is env-driven:
- *   AI_API_KEY        - required to enable the feature (no key => disabled)
- *   AI_BASE_URL       - default https://ai-gateway.vercel.sh/v1
- *   AI_MODEL          - default anthropic/claude-sonnet-5-5
- *   AI_TIMEOUT_MS     - default 45000
+ * Generation runs as three parallel requests (MCQ, short, long) so a full
+ * paper fits inside the function time limit, then every item is validated:
+ *  - MCQ: exactly four distinct options, a valid correct index (never
+ *    defaulted — an item without a trustworthy key is dropped) and an
+ *    explanation;
+ *  - short/long: a model answer; long questions carry a marking scheme whose
+ *    marks add up to the question's marks;
+ *  - no duplicates (exact or near-duplicate wording) within the paper;
+ *  - with source material, the answer must be supported by the material's
+ *    own words, or the item is dropped.
+ * A shortfall triggers one top-up request; anything still missing is reported,
+ * not invented.
  */
-
-const apiKey = () => process.env.AI_API_KEY || process.env.AI_GATEWAY_API_KEY || '';
-const baseUrl = () =>
-  (process.env.AI_BASE_URL || 'https://ai-gateway.vercel.sh/v1').replace(/\/$/, '');
-const model = () => process.env.AI_MODEL || 'anthropic/claude-sonnet-5-5';
-const timeoutMs = () => Number(process.env.AI_TIMEOUT_MS || 45000);
-
 const hf = require('./hfClient');
+const { contentWords, groundedShare } = require('./aiTextService');
 
-// Provider order: an explicitly configured gateway key (AI_API_KEY) keeps the
-// original behaviour; otherwise a Hugging Face token (HF_API_TOKEN) enables the
-// Hugging Face router. With neither, the client uses its offline generator.
-const useGateway = () => Boolean(apiKey().trim());
-const isConfigured = () => useGateway() || hf.isConfigured();
-const provider = () => (useGateway() ? 'gateway' : (hf.isConfigured() ? 'huggingface' : null));
-const MAX_SOURCE_CHARS = 12000;
+const isConfigured = () => hf.isConfigured();
+const provider = () => hf.provider();
 
-const VALID_TYPES = new Set(['mcq', 'short', 'long']);
+const MAX_SOURCE_CHARS = 30000;
+const TYPES = ['mcq', 'short', 'long'];
+const DIFFICULTIES = ['Easy', 'Medium', 'Hard'];
+const GROUNDED = 0.55;
 
-// Keeps only well-formed items so a malformed model response can never inject
-// broken questions into a paper. Invalid entries are dropped, not guessed.
-const sanitizeItems = (raw) => {
-  if (!Array.isArray(raw)) return [];
-  const out = [];
-  for (const item of raw) {
-    if (!item || typeof item !== 'object') continue;
-    const type = String(item.type || '').toLowerCase();
-    const text = String(item.text || '').trim();
-    if (!VALID_TYPES.has(type) || !text) continue;
+const norm = (t) => String(t || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+const jaccard = (a, b) => {
+  const A = new Set(contentWords(a));
+  const B = new Set(contentWords(b));
+  if (!A.size || !B.size) return 0;
+  let inter = 0;
+  for (const w of A) if (B.has(w)) inter += 1;
+  return inter / (A.size + B.size - inter);
+};
+const roundHalf = (v) => Math.round(v * 2) / 2;
 
+/** Makes a long question's marking-scheme marks add up to `marks` (0.5 steps). */
+function balanceScheme(scheme, marks) {
+  const items = scheme.filter((s) => s.point && Number(s.marks) > 0);
+  if (!items.length || !(marks > 0)) return [];
+  const sum = items.reduce((s, x) => s + Number(x.marks), 0);
+  const scaled = items.map((x) => ({ point: x.point, marks: Math.max(0.5, roundHalf((Number(x.marks) / sum) * marks)) }));
+  const diff = roundHalf(marks - scaled.reduce((s, x) => s + x.marks, 0));
+  scaled[scaled.length - 1].marks = Math.max(0.5, roundHalf(scaled[scaled.length - 1].marks + diff));
+  return scaled.reduce((s, x) => s + x.marks, 0) === marks ? scaled : [];
+}
+
+/**
+ * Keeps only well-formed items of `type`. Returns { items, dropped } where
+ * dropped counts reasons, so the caller can report them.
+ */
+function sanitizeItems(raw, type, { marks = 0, vocab = null, existing = [] } = {}) {
+  const items = [];
+  const dropped = {};
+  const drop = (reason) => { dropped[reason] = (dropped[reason] || 0) + 1; };
+  const seen = [...existing];
+  for (const item of Array.isArray(raw) ? raw : []) {
+    if (!item || typeof item !== 'object') { drop('malformed'); continue; }
+    const itemType = String(item.type || type).toLowerCase();
+    const text = String(item.text || item.question || '').trim();
+    if (itemType !== type || !text) { drop('malformed'); continue; }
+    if (seen.some((t) => norm(t) === norm(text) || jaccard(t, text) >= 0.66)) { drop('duplicate'); continue; }
     const clean = {
       type,
       chapter: String(item.chapter || '').trim(),
       text,
       answer: String(item.answer || '').trim(),
-      keywords: Array.isArray(item.keywords)
-        ? item.keywords.map((k) => String(k)).slice(0, 8)
-        : [],
-      difficulty: ['Easy', 'Medium', 'Hard'].includes(item.difficulty)
-        ? item.difficulty
-        : 'Medium'
+      explanation: String(item.explanation || '').trim(),
+      keywords: Array.isArray(item.keywords) ? item.keywords.map((k) => String(k).trim()).filter(Boolean).slice(0, 8) : [],
+      difficulty: DIFFICULTIES.includes(item.difficulty) ? item.difficulty : 'Medium',
     };
-
     if (type === 'mcq') {
-      const options = Array.isArray(item.options)
-        ? item.options.map((o) => String(o)).filter((o) => o.trim())
-        : [];
-      if (options.length < 4) continue; // an MCQ must have four options
-      clean.options = options.slice(0, 4);
+      const options = Array.isArray(item.options) ? item.options.map((o) => String(o).trim()) : [];
       const idx = Number(item.correctIndex);
-      clean.correctIndex = Number.isInteger(idx) && idx >= 0 && idx < 4 ? idx : 0;
+      if (options.length !== 4 || options.some((o) => !o) || new Set(options.map(norm)).size !== 4) { drop('bad_options'); continue; }
+      if (!Number.isInteger(idx) || idx < 0 || idx > 3) { drop('no_valid_answer'); continue; }
+      clean.options = options;
+      clean.correctIndex = idx;
+      clean.answer = options[idx];
+    } else {
+      if (!clean.answer) { drop('no_answer'); continue; }
+      if (type === 'long') {
+        const scheme = (Array.isArray(item.marking_scheme) ? item.marking_scheme : [])
+          .map((s) => ({ point: String(s?.point || '').trim(), marks: Number(s?.marks) }));
+        clean.markingScheme = balanceScheme(scheme, marks);
+      }
     }
-    out.push(clean);
+    if (vocab) {
+      const evidence = type === 'mcq' ? `${clean.answer} ${clean.explanation}` : clean.answer;
+      if (groundedShare(evidence, vocab) < GROUNDED) { drop('not_in_source'); continue; }
+    }
+    seen.push(text);
+    items.push(clean);
   }
-  return out;
+  return { items, dropped };
+}
+
+const SHAPES = {
+  mcq: '{"type":"mcq","chapter":"...","text":"question stem","options":["...","...","...","..."],"correctIndex":0,'
+    + '"explanation":"why the correct option is right","keywords":["..."],"difficulty":"Easy|Medium|Hard"}',
+  short: '{"type":"short","chapter":"...","text":"question","answer":"concise model answer (2-4 sentences)",'
+    + '"keywords":["key concepts a correct answer must contain"],"difficulty":"Easy|Medium|Hard"}',
+  long: '{"type":"long","chapter":"...","text":"examination-style question","answer":"full model answer",'
+    + '"marking_scheme":[{"point":"what earns marks","marks":2}],"keywords":["..."],"difficulty":"Easy|Medium|Hard"}',
 };
+const LABEL = { mcq: 'multiple-choice questions', short: 'short-answer questions', long: 'long (descriptive) questions' };
 
-const buildPrompt = (config) => {
-  const {
-    subject,
-    classLabel,
-    chapters = [],
-    difficulty = 'Medium',
-    mcqCount = 10,
-    shortCount = 8,
-    longCount = 3,
-    sourceText = ''
-  } = config;
-  const source = String(sourceText || '').trim().slice(0, MAX_SOURCE_CHARS);
-
-  const chapterLine = chapters.length
-    ? `Chapters/topics to cover: ${chapters.join(', ')}.`
-    : 'Cover the standard syllabus for this class and subject.';
-
+function buildPrompt(type, count, config, avoid = []) {
+  const { subject, classLabel, chapters = [], difficulty = 'Medium', language = 'en', marks = {} } = config;
+  const source = String(config.sourceText || '').trim().slice(0, MAX_SOURCE_CHARS);
+  const level = difficulty === 'Mixed'
+    ? 'a balanced mix of Easy, Medium and Hard (label each item)'
+    : `${difficulty} (label each item "${difficulty}")`;
   return [
-    {
-      role: 'system',
-      content:
-        'You are an expert Pakistani school examination paper setter. You ' +
-        'produce accurate, curriculum-relevant questions and never fabricate ' +
-        'facts. You reply with STRICT JSON only, no commentary.'
-    },
-    {
-      role: 'user',
-      content:
-        `Create examination questions for:\n` +
-        `Subject: ${subject}\nClass: ${classLabel}\n${chapterLine}\n` +
-        `Difficulty: ${difficulty}.\n\n` +
-        `Produce approximately ${mcqCount} MCQs, ${shortCount} short ` +
-        `questions and ${longCount} long questions.\n\n` +
-        `Return a JSON object of the exact shape:\n` +
-        `{"items":[{"type":"mcq|short|long","chapter":"...","text":"...",` +
-        `"options":["A","B","C","D"],"correctIndex":0,"answer":"model answer ` +
-        `or marking guideline","keywords":["..."],"difficulty":"Easy|Medium|Hard"}]}\n` +
-        `Rules: every mcq has exactly 4 options and a correctIndex 0-3; short ` +
-        `and long items omit options/correctIndex but include a concise model ` +
-        `answer. Use Pakistani educational terminology. Do not repeat questions.` +
-        (source
-          ? '\n\nSOURCE MATERIAL (from the teacher\'s uploaded document). Base ' +
-            'every question and answer ONLY on this material; if it does not ' +
-            'support a question type, produce fewer items rather than inventing ' +
-            'facts. Write in the same language as the material.\n<<<\n' +
-            source + '\n>>>'
-          : '')
-    }
+    { role: 'system', content: 'You are an expert examination paper setter for Pakistani boards (9th, 10th, 1st Year, 2nd Year). '
+      + 'You write accurate, unambiguous, curriculum-appropriate questions and never state false facts. '
+      + 'Reply with one strict JSON object only.' },
+    { role: 'user', content: `Subject: ${subject}\nClass: ${classLabel || 'not specified'}\n`
+      + `${chapters.length ? `Chapters/topics: ${chapters.join(', ')}.` : 'Cover the main topics.'}\n`
+      + `Difficulty: ${level}.\nLanguage: ${language === 'ur' ? 'Urdu' : 'English'}.\n\n`
+      + `Write exactly ${count} ${LABEL[type]}${type === 'long' && marks.long ? ` worth ${marks.long} marks each (the marking scheme must add up to ${marks.long})` : ''}`
+      + `${type === 'short' && marks.short ? ` worth ${marks.short} marks each` : ''}.\n`
+      + `Return {"items":[${SHAPES[type]}]}.\n`
+      + (type === 'mcq' ? 'Each MCQ has exactly four different options, one correct answer (correctIndex 0-3, vary its position) and plausible distractors. ' : '')
+      + 'Do not repeat or rephrase the same question.'
+      + (avoid.length ? `\nDo NOT repeat any of these existing questions:\n${avoid.map((q) => `- ${q}`).join('\n')}` : '')
+      + (source ? '\n\nSOURCE MATERIAL (from the teacher\'s uploaded document). Base every question, option, answer and '
+        + 'explanation ONLY on this material; use its own terms. If it cannot support that many questions, return fewer '
+        + `rather than inventing facts.\n<<<\n${source}\n>>>` : '') },
   ];
-};
+}
 
-const parseContent = (content) => {
-  if (!content) return [];
-  // Models sometimes wrap JSON in prose or code fences; extract the object.
-  let text = String(content).trim();
-  const fence = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  if (fence) text = fence[1].trim();
-  const start = text.indexOf('{');
-  const end = text.lastIndexOf('}');
-  if (start !== -1 && end !== -1 && end > start) {
-    text = text.slice(start, end + 1);
+const validateItemsReply = (o) => (Array.isArray(o.items) ? [] : ['The JSON must have an "items" array.']);
+
+async function generateType(type, count, config, vocab, deadline, existing) {
+  const items = [];
+  const dropped = {};
+  const merge = (d) => { for (const [k, v] of Object.entries(d)) dropped[k] = (dropped[k] || 0) + v; };
+  const marks = type === 'long' ? Number(config.marks?.long) || 0 : 0;
+  for (let round = 0; round < 2 && items.length < count; round += 1) {
+    if (round > 0 && deadline - Date.now() < 12000) break; // no time for a top-up
+    const want = count - items.length;
+    const reply = await hf.chatJson(buildPrompt(type, round ? want : count, config, [...existing, ...items.map((i) => i.text)].slice(-40)),
+      validateItemsReply, { temperature: 0.4, maxTokens: Math.min(6000, 400 + want * (type === 'long' ? 450 : 220)), deadline });
+    const result = sanitizeItems(reply.items, type, { marks, vocab, existing: [...existing, ...items.map((i) => i.text)] });
+    merge(result.dropped);
+    items.push(...result.items.slice(0, want));
   }
-  try {
-    const parsed = JSON.parse(text);
-    return sanitizeItems(parsed.items || parsed.questions || parsed);
-  } catch (_) {
-    return [];
-  }
-};
+  return { items, dropped };
+}
 
 /**
- * Returns a sanitized list of question items, or throws an Error with a
- * `.status` when the upstream call fails. Never throws for "not configured" —
- * callers should check `isConfigured()` first.
+ * Validated items for the requested paper.
+ * @returns {{items, report:{requested, produced, dropped}}}
  */
-const generateItems = async (config) => {
-  if (!useGateway()) {
-    const content = await hf.chat(buildPrompt(config), { temperature: 0.4, maxTokens: 3500, json: true });
-    return parseContent(content);
+async function generateItems(config) {
+  const counts = { mcq: Math.max(0, Math.min(60, Number(config.mcqCount) || 0)),
+    short: Math.max(0, Math.min(60, Number(config.shortCount) || 0)),
+    long: Math.max(0, Math.min(20, Number(config.longCount) || 0)) };
+  const source = String(config.sourceText || '').trim().slice(0, MAX_SOURCE_CHARS);
+  const vocab = source.length > 200 ? new Set(contentWords(source)) : null;
+  const deadline = Date.now() + 52000;
+  const settled = await Promise.allSettled(TYPES.map((type) => (counts[type]
+    ? generateType(type, counts[type], { ...config, sourceText: source }, vocab, deadline, [])
+    : Promise.resolve({ items: [], dropped: {} }))));
+  const failures = settled.filter((s) => s.status === 'rejected');
+  if (failures.length === TYPES.length || (failures.length && settled.every((s) => s.status === 'rejected' || !s.value.items.length))) {
+    throw failures[0].reason;
   }
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs());
-  try {
-    const response = await fetch(`${baseUrl()}/chat/completions`, {
-      method: 'POST',
-      signal: controller.signal,
-      headers: {
-        Authorization: `Bearer ${apiKey()}`,
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({
-        model: model(),
-        temperature: 0.4,
-        messages: buildPrompt(config),
-        response_format: { type: 'json_object' }
-      })
-    });
-
-    if (!response.ok) {
-      const error = new Error(`AI provider returned ${response.status}.`);
-      error.status = 502;
-      throw error;
+  const items = [];
+  const dropped = {};
+  const produced = {};
+  const failedTypes = [];
+  settled.forEach((s, i) => {
+    const type = TYPES[i];
+    if (s.status === 'rejected') { failedTypes.push(type); produced[type] = 0; return; }
+    produced[type] = s.value.items.length;
+    items.push(...s.value.items);
+    for (const [k, v] of Object.entries(s.value.dropped)) dropped[k] = (dropped[k] || 0) + v;
+  });
+  // Cross-type duplicates (an MCQ stem repeated as a short question).
+  const final = [];
+  for (const item of items) {
+    if (final.some((f) => norm(f.text) === norm(item.text) || jaccard(f.text, item.text) >= 0.85)) {
+      dropped.duplicate = (dropped.duplicate || 0) + 1;
+      produced[item.type] -= 1;
+      continue;
     }
-    const data = await response.json();
-    const content = data?.choices?.[0]?.message?.content;
-    return parseContent(content);
-  } catch (err) {
-    if (err.status) throw err;
-    const wrapped = new Error(`AI question generation failed: ${err.message}`);
-    wrapped.status = 502;
-    throw wrapped;
-  } finally {
-    clearTimeout(timer);
+    final.push(item);
   }
-};
+  return { items: final, report: { requested: counts, produced, dropped, failed_types: failedTypes, grounded_in_source: Boolean(vocab) } };
+}
 
-module.exports = { isConfigured, provider, generateItems, sanitizeItems, parseContent, buildPrompt };
+module.exports = { isConfigured, provider, generateItems, sanitizeItems, buildPrompt, balanceScheme, MAX_SOURCE_CHARS };

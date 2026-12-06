@@ -1,17 +1,25 @@
 /**
- * Hugging Face text tools. Hugging Face itself is mocked at fetch level: these
- * tests prove what the backend does with model output (grounding, review
- * flags, provider choice, no-token behaviour), not the model's quality.
+ * AI text pipelines (OCR, summarization, semantic grading) and the shared
+ * provider layer. The provider is mocked at fetch level: these tests prove
+ * what the backend does with model output — grounding, validation, retries,
+ * confidence, error codes, no-token behaviour — not the models' quality
+ * (that is covered by the live check in scripts/ai-live-check.js).
  */
 const request = require('supertest');
 const jwt = require('jsonwebtoken');
 
-const ok = (body) => ({ ok: true, status: 200, json: async () => body });
+const ok = (body) => ({ ok: true, status: 200, json: async () => body, headers: { get: () => null } });
+const fail = (status, retryAfter = null) => ({ ok: false, status, json: async () => ({}), headers: { get: () => retryAfter } });
 const chatReply = (content) => ok({ choices: [{ message: { content } }] });
 
-describe('Hugging Face text tools', () => {
+describe('AI text pipelines', () => {
   const originalFetch = global.fetch;
   const originalEnv = { ...process.env };
+  beforeEach(() => {
+    delete process.env.AI_API_KEY; delete process.env.AI_GATEWAY_API_KEY;
+    process.env.HF_API_TOKEN = 'hf_test';
+    process.env.HF_RETRIES = '1';
+  });
   afterEach(() => {
     global.fetch = originalFetch;
     process.env = { ...originalEnv };
@@ -19,32 +27,136 @@ describe('Hugging Face text tools', () => {
   });
 
   const load = () => require('../src/services/aiTextService');
+  const hf = () => require('../src/services/hfClient');
 
-  describe('summarize (grounding)', () => {
-    const NOTES = 'Photosynthesis happens in chloroplasts. Plants use sunlight, water and carbon dioxide '
-      + 'to make glucose. Oxygen is released as a by-product. Chlorophyll absorbs mostly red and blue light.';
-
-    it('keeps grounded output and drops sentences that are not supported by the notes', async () => {
-      process.env.HF_API_TOKEN = 'hf_test';
-      global.fetch = jest.fn(async () => chatReply(JSON.stringify({
-        summary: 'Plants make glucose from sunlight, water and carbon dioxide in chloroplasts. '
-          + 'Einstein discovered photosynthesis in Germany during 1905.',
-        key_points: ['Oxygen is released as a by-product.', 'Photosynthesis evolved three billion years ago in cyanobacteria.'],
-        revision_questions: [
-          { question: 'Where does photosynthesis happen?', answer: 'In chloroplasts.' },
-          { question: 'Who discovered it?', answer: 'Albert Einstein in Berlin.' },
-        ],
-      })));
-      const r = await load().summarize(NOTES);
-      expect(r.summary).toBe('Plants make glucose from sunlight, water and carbon dioxide in chloroplasts.');
-      expect(r.key_points).toEqual(['Oxygen is released as a by-product.']);
-      expect(r.revision_questions).toEqual([{ question: 'Where does photosynthesis happen?', answer: 'In chloroplasts.' }]);
-      expect(r.dropped).toBe(3);
-      // Token goes only to Hugging Face, as a bearer header.
+  describe('provider layer', () => {
+    it('uses served default models and sends the token only as a bearer header', async () => {
+      global.fetch = jest.fn(async () => chatReply('hello'));
+      expect(await hf().chat([{ role: 'user', content: 'hi' }])).toBe('hello');
       const [url, options] = global.fetch.mock.calls[0];
       expect(url).toBe('https://router.huggingface.co/v1/chat/completions');
       expect(options.headers.Authorization).toBe('Bearer hf_test');
-      expect(JSON.parse(options.body).messages[1].content).toContain(NOTES);
+      expect(JSON.parse(options.body).model).toBe('Qwen/Qwen3-30B-A3B-Instruct-2507');
+      expect(hf().describe()).toMatchObject({ provider: 'huggingface', vision_model: 'Qwen/Qwen3-VL-30B-A3B-Instruct' });
+    });
+
+    it('retries a rate-limited or overloaded request, then succeeds', async () => {
+      global.fetch = jest.fn().mockResolvedValueOnce(fail(503, '0')).mockResolvedValueOnce(chatReply('fine'));
+      expect(await hf().chat([{ role: 'user', content: 'x' }])).toBe('fine');
+      expect(global.fetch).toHaveBeenCalledTimes(2);
+    });
+
+    it('switches to the fallback model when the primary is unavailable', async () => {
+      global.fetch = jest.fn(async (url, o) => (JSON.parse(o.body).model.startsWith('Qwen') ? fail(400) : chatReply('from llama')));
+      expect(await hf().chat([{ role: 'user', content: 'x' }])).toBe('from llama');
+      expect(JSON.parse(global.fetch.mock.calls.at(-1)[1].body).model).toBe('meta-llama/Llama-3.1-8B-Instruct');
+    });
+
+    it('does not retry or fall back on auth and quota errors', async () => {
+      global.fetch = jest.fn(async () => fail(402));
+      await expect(hf().chat([{ role: 'user', content: 'x' }])).rejects.toMatchObject({ code: 'AI_QUOTA', status: 503 });
+      expect(global.fetch).toHaveBeenCalledTimes(1);
+      global.fetch = jest.fn(async () => fail(401));
+      await expect(hf().chat([{ role: 'user', content: 'x' }])).rejects.toMatchObject({ code: 'AI_AUTH' });
+      expect(global.fetch).toHaveBeenCalledTimes(1);
+    });
+
+    it('repairs one malformed JSON reply and rejects a second one', async () => {
+      global.fetch = jest.fn().mockResolvedValueOnce(chatReply('not json')).mockResolvedValueOnce(chatReply('```json\n{"a":1}\n```'));
+      expect(await hf().chatJson([{ role: 'user', content: 'x' }], (o) => (o.a === 1 ? [] : ['a must be 1']))).toEqual({ a: 1 });
+      global.fetch = jest.fn(async () => chatReply('{"a":2}'));
+      await expect(hf().chatJson([{ role: 'user', content: 'x' }], (o) => (o.a === 1 ? [] : ['a must be 1'])))
+        .rejects.toMatchObject({ code: 'AI_INVALID' });
+    });
+
+    it('strips reasoning blocks from replies', async () => {
+      global.fetch = jest.fn(async () => chatReply('<think>hmm</think>{"a":1}'));
+      expect(await hf().chatJson([{ role: 'user', content: 'x' }], () => [])).toEqual({ a: 1 });
+    });
+  });
+
+  describe('text cleaning and readability', () => {
+    it('re-joins hyphenated words, drops symbol noise and running headers, keeps lines apart', () => {
+      const { cleanText } = load();
+      const raw = 'Govt. College Calendar\nThe exami-\nnation starts on 12 March 2026.\n|| ~~ ._ ,, ||\n'
+        + 'Govt. College Calendar\nSpring break: 20–24 March\nGovt. College Calendar\nGovt. College Calendar';
+      const out = cleanText(raw);
+      expect(out).toContain('The examination starts on 12 March 2026.');
+      expect(out).not.toContain('~~');
+      expect(out).toContain('Spring break: 20-24 March');
+      expect(out.split('\n').filter((l) => l === 'Govt. College Calendar')).toHaveLength(2);
+    });
+
+    it('rejects gibberish and near-empty text, accepts real notes', () => {
+      const { readability } = load();
+      expect(readability('xq zzk ### 0O0 l1l |||').readable).toBe(false);
+      expect(readability('Photosynthesis.').readable).toBe(false);
+      expect(readability('Photosynthesis happens in chloroplasts. Plants use sunlight, water and carbon dioxide to make glucose '
+        + 'and oxygen. Chlorophyll absorbs red and blue light strongly.').readable).toBe(true);
+    });
+  });
+
+  describe('OCR', () => {
+    it('returns the cleaned transcription and reports blank images as unreadable', async () => {
+      global.fetch = jest.fn(async () => chatReply('Annual Calendar 2026\nMid-term exams: 2 March 2026\nResult day: 30 March 2026'));
+      const r = await load().ocrImage('data:image/png;base64,AAAA');
+      expect(r).toMatchObject({ readable: true, model: 'Qwen/Qwen3-VL-30B-A3B-Instruct' });
+      expect(r.text).toContain('Mid-term exams: 2 March 2026');
+      const body = JSON.parse(global.fetch.mock.calls[0][1].body);
+      expect(body.messages[0].content[0]).toEqual({ type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } });
+      global.fetch = jest.fn(async () => chatReply('NO_READABLE_TEXT'));
+      expect(await load().ocrImage('data:image/png;base64,AAAA')).toMatchObject({ text: '', readable: false });
+    });
+  });
+
+  describe('summarize', () => {
+    const NOTES = 'Photosynthesis happens in chloroplasts. Plants use sunlight, water and carbon dioxide '
+      + 'to make glucose. Oxygen is released as a by-product. Chlorophyll absorbs mostly red and blue light. '
+      + 'The light reactions take place in the thylakoid membranes on 21 June every year in the experiment.';
+    const reply = {
+      title: 'Photosynthesis in chloroplasts',
+      short_summary: 'Plants make glucose from sunlight, water and carbon dioxide in chloroplasts. '
+        + 'Einstein discovered photosynthesis in Germany during 1905.',
+      detailed_summary: ['Photosynthesis happens in chloroplasts. Oxygen is released as a by-product.'],
+      key_points: ['Oxygen is released as a by-product.', 'Photosynthesis evolved three billion years ago in cyanobacteria.'],
+      exam_notes: ['Chlorophyll absorbs red and blue light.'],
+      definitions: [{ term: 'Chlorophyll', definition: 'The pigment that absorbs mostly red and blue light.' },
+        { term: 'Mitochondria', definition: 'Powerhouse of the cell producing ATP energy molecules.' }],
+      dates: [{ date: '21 June', detail: 'The light reactions experiment takes place.' },
+        { date: '4 July 1776', detail: 'Independence declared in America.' }],
+      questions: [{ question: 'Where does photosynthesis happen?', answer: 'In chloroplasts.' },
+        { question: 'Who discovered it?', answer: 'Albert Einstein in Berlin.' }],
+    };
+
+    it('returns every section, keeping only content supported by the document', async () => {
+      global.fetch = jest.fn(async () => chatReply(JSON.stringify(reply)));
+      const r = await load().summarize(NOTES, { fileName: 'bio.pdf' });
+      expect(r.title).toBe('Photosynthesis in chloroplasts');
+      expect(r.short_summary).toBe('Plants make glucose from sunlight, water and carbon dioxide in chloroplasts.');
+      expect(r.detailed_summary).toHaveLength(1);
+      expect(r.key_points).toEqual(['Oxygen is released as a by-product.']);
+      expect(r.exam_notes).toEqual(['Chlorophyll absorbs red and blue light.']);
+      expect(r.definitions.map((d) => d.term)).toEqual(['Chlorophyll']);
+      // Only dates written in the document survive.
+      expect(r.dates).toEqual([{ date: '21 June', detail: 'The light reactions experiment takes place.' }]);
+      expect(r.questions).toEqual([{ question: 'Where does photosynthesis happen?', answer: 'In chloroplasts.' }]);
+      // Old app versions read these.
+      expect(r.summary).toBe(r.short_summary);
+      expect(r.revision_questions).toEqual(r.questions);
+      expect(r.dropped).toBe(5);
+      expect(JSON.parse(global.fetch.mock.calls[0][1].body).messages[1].content).toContain('"bio.pdf"');
+    });
+
+    it('never calls the model for an unreadable document', async () => {
+      global.fetch = jest.fn();
+      await expect(load().summarize('xq zzk ### 0O0 l1l ||| ~~~ ._. qq')).rejects.toMatchObject({ code: 'UNREADABLE', status: 422 });
+      expect(global.fetch).not.toHaveBeenCalled();
+    });
+
+    it('fails clearly when nothing the model wrote is supported', async () => {
+      global.fetch = jest.fn(async () => chatReply(JSON.stringify({ short_summary: 'Einstein discovered gravity in 1905 in Berlin.',
+        detailed_summary: [], key_points: ['Quantum physics changed the world.'] })));
+      await expect(load().summarize(NOTES)).rejects.toMatchObject({ code: 'AI_EMPTY' });
     });
 
     it('grounds Urdu text by its own script', () => {
@@ -56,68 +168,59 @@ describe('Hugging Face text tools', () => {
   });
 
   describe('gradeAnswer', () => {
-    const mockHf = (similarity, feedback = 'Mentions chloroplasts; misses oxygen.') => {
-      process.env.HF_API_TOKEN = 'hf_test';
+    const input = { question: 'Explain the importance of operating systems.',
+      answerKey: 'An operating system manages computer hardware and software resources.',
+      keywords: ['hardware', 'software', 'resources'], maxMarks: 2 };
+    const mock = (evaluation, similarity) => {
       global.fetch = jest.fn(async (url) => (url.includes('/hf-inference/models/')
-        ? ok([similarity])
-        : chatReply(feedback)));
+        ? (similarity === null ? fail(500) : ok([similarity]))
+        : chatReply(JSON.stringify(evaluation))));
     };
-    const input = { question: 'Describe photosynthesis.', answerKey: 'Plants use sunlight to make glucose and release oxygen.',
-      keywords: ['sunlight', 'glucose', 'oxygen'], maxMarks: 5 };
+    const full = { awarded_marks: 2, verdict: 'correct', correct_concepts: ['manages hardware', 'manages software/programs'],
+      missing_concepts: [], incorrect_points: [], reasoning: 'Same idea in different words.', feedback: 'Good answer.' };
 
-    it('maps a strong semantic match to high marks with high confidence', async () => {
-      mockHf(0.9);
-      const r = await load().gradeAnswer({ ...input, studentAnswer: 'Green plants turn sunlight into glucose food and give out oxygen gas.' });
-      expect(r).toMatchObject({ suggested_marks: 5, similarity: 0.9, confidence: 'high', needs_review: false, method: 'semantic',
-        matched_keywords: ['sunlight', 'glucose', 'oxygen'] });
-      expect(r.feedback).toBe('Mentions chloroplasts; misses oxygen.');
+    it('gives full marks to the same concept in different words (OS example)', async () => {
+      mock(full, 0.78);
+      const r = await load().gradeAnswer({ ...input, studentAnswer: 'The OS controls the computer\'s hardware and manages its programs.' });
+      expect(r).toMatchObject({ suggested_marks: 2, verdict: 'correct', confidence: 'high', needs_review: false,
+        manual_required: false, method: 'semantic', similarity: 0.78 });
+      expect(r.correct_concepts).toHaveLength(2);
+      // Keyword coverage is shown but does not decide the marks (only "hardware" literally matches).
+      expect(r.matched_keywords).toEqual(['hardware']);
+      const prompt = JSON.parse(global.fetch.mock.calls.find(([u]) => u.endsWith('/chat/completions'))[1].body).messages[1].content;
+      expect(prompt).toContain('Maximum marks: 2');
     });
 
-    it('flags partial matches for manual review', async () => {
-      mockHf(0.55);
-      const r = await load().gradeAnswer({ ...input, studentAnswer: 'Plants need sunlight and water to grow tall and green leaves.' });
-      expect(r.needs_review).toBe(true);
-      expect(r.review_reasons).toContain('The answer only partly matches the answer key.');
-      expect(r.suggested_marks).toBe(2.5);
-      expect(r.missing_keywords).toEqual(['glucose', 'oxygen']);
+    it('marks partial answers as partial and asks for review', async () => {
+      mock({ ...full, awarded_marks: 1, verdict: 'partially_correct', missing_concepts: ['software resources'] }, 0.55);
+      const r = await load().gradeAnswer({ ...input, studentAnswer: 'It controls the hardware parts like the CPU and memory of a computer.' });
+      expect(r).toMatchObject({ suggested_marks: 1, verdict: 'partially_correct', confidence: 'medium', needs_review: true });
+      expect(r.missing_concepts).toEqual(['software resources']);
+    });
+
+    it('requires manual grading when the evaluation and the similarity check disagree', async () => {
+      mock(full, 0.2);
+      const r = await load().gradeAnswer({ ...input, studentAnswer: 'Windows is a popular product made by a large company in America.' });
+      expect(r).toMatchObject({ confidence: 'low', manual_required: true, needs_review: true });
+    });
+
+    it('still grades with medium confidence when the similarity check is down', async () => {
+      mock(full, null);
+      const r = await load().gradeAnswer({ ...input, studentAnswer: 'The OS controls the computer\'s hardware and manages its programs.' });
+      expect(r).toMatchObject({ suggested_marks: 2, similarity: null, confidence: 'medium', needs_review: true });
+    });
+
+    it('rejects marks above the maximum instead of clamping a bad reply', async () => {
+      global.fetch = jest.fn(async (url) => (url.includes('/hf-inference/') ? ok([0.8]) : chatReply(JSON.stringify({ ...full, awarded_marks: 7 }))));
+      await expect(load().gradeAnswer({ ...input, studentAnswer: 'The OS controls the computer hardware and programs.' }))
+        .rejects.toMatchObject({ code: 'AI_INVALID' });
     });
 
     it('does not call the model for an unreadable answer', async () => {
-      mockHf(0.9);
+      global.fetch = jest.fn();
       const r = await load().gradeAnswer({ ...input, studentAnswer: 'xx' });
-      expect(r).toMatchObject({ suggested_marks: 0, needs_review: true, confidence: 'low' });
+      expect(r).toMatchObject({ suggested_marks: 0, manual_required: true, confidence: 'low' });
       expect(global.fetch).not.toHaveBeenCalled();
-    });
-
-    it('falls back to keyword feedback when the feedback call fails', async () => {
-      process.env.HF_API_TOKEN = 'hf_test';
-      global.fetch = jest.fn(async (url) => (url.includes('/hf-inference/')
-        ? ok([0.86]) : { ok: false, status: 500, json: async () => ({}) }));
-      const r = await load().gradeAnswer({ ...input, studentAnswer: 'Plants use sunlight to make glucose for energy every day.' });
-      expect(r.feedback).toBe('Key points not found in the answer: oxygen.');
-      expect(r.suggested_marks).toBe(5);
-    });
-  });
-
-  describe('exam question provider', () => {
-    it('uses Hugging Face when only HF_API_TOKEN is set and grounds questions in the source', async () => {
-      delete process.env.AI_API_KEY; delete process.env.AI_GATEWAY_API_KEY;
-      process.env.HF_API_TOKEN = 'hf_test';
-      global.fetch = jest.fn(async () => chatReply(JSON.stringify({ items: [
-        { type: 'short', text: 'Define force.', answer: 'Mass times acceleration.' },
-      ] })));
-      const svc = require('../src/services/aiQuestionService');
-      expect(svc.provider()).toBe('huggingface');
-      const items = await svc.generateItems({ subject: 'Physics', sourceText: 'Force equals mass times acceleration.' });
-      expect(items).toHaveLength(1);
-      const body = JSON.parse(global.fetch.mock.calls[0][1].body);
-      expect(body.model).toBe('Qwen/Qwen2.5-7B-Instruct');
-      expect(body.messages[1].content).toContain('Force equals mass times acceleration.');
-    });
-
-    it('keeps the existing gateway when AI_API_KEY is set', () => {
-      process.env.AI_API_KEY = 'gw'; process.env.HF_API_TOKEN = 'hf_test';
-      expect(require('../src/services/aiQuestionService').provider()).toBe('gateway');
     });
   });
 
@@ -132,32 +235,45 @@ describe('Hugging Face text tools', () => {
     };
 
     it('requires login, restricts grading to staff and returns 501 without a token', async () => {
-      delete process.env.HF_API_TOKEN; delete process.env.AI_API_KEY; delete process.env.AI_GATEWAY_API_KEY;
+      delete process.env.HF_API_TOKEN;
       const app = appWith();
       expect((await request(app).post('/api/v2/ai/summarize').send({ text: 'x' })).statusCode).toBe(401);
       const status = await request(app).get('/api/v2/ai/status').set('Authorization', `Bearer ${token('STUDENT')}`);
-      expect(status.body.data).toEqual({ summarize: false, grade: false, generate: false, provider: null });
+      expect(status.body.data).toMatchObject({ summarize: false, grade: false, ocr: false, generate: false, provider: null, chat_model: null });
       expect((await request(app).post('/api/v2/ai/grade').set('Authorization', `Bearer ${token('STUDENT')}`)
         .send({ maxMarks: 5, answerKey: 'k', studentAnswer: 'a' })).statusCode).toBe(403);
-      const r = await request(app).post('/api/v2/ai/summarize').set('Authorization', `Bearer ${token('STUDENT')}`)
-        .send({ text: 'Long enough notes about photosynthesis in green plants and their leaves.' });
-      expect(r.statusCode).toBe(501);
-      expect(r.body.code).toBe('AI_NOT_CONFIGURED');
+      for (const [path, body] of [['/api/v2/ai/summarize', { text: 'Long enough notes about photosynthesis in green plants and their leaves.' }],
+        ['/api/v2/ai/ocr', { image: 'data:image/png;base64,AAAA' }]]) {
+        const r = await request(app).post(path).set('Authorization', `Bearer ${token('STUDENT')}`).send(body);
+        expect(r.statusCode).toBe(501);
+        expect(r.body.code).toBe('AI_NOT_CONFIGURED');
+      }
     });
 
-    it('validates input and serves grounded results when configured', async () => {
-      process.env.HF_API_TOKEN = 'hf_test';
+    it('validates input, passes AI error codes through and never echoes the token', async () => {
       const app = appWith();
-      global.fetch = jest.fn(async () => chatReply(JSON.stringify({ summary: 'Plants make food in leaves.', key_points: [], revision_questions: [] })));
       const auth = { Authorization: `Bearer ${token('TEACHER')}` };
       expect((await request(app).post('/api/v2/ai/summarize').set(auth).send({ text: 'short' })).statusCode).toBe(400);
       expect((await request(app).post('/api/v2/ai/grade').set(auth).send({ maxMarks: 5, studentAnswer: 'a' })).statusCode).toBe(400);
-      const r = await request(app).post('/api/v2/ai/summarize').set(auth)
-        .send({ text: 'Plants make food in their leaves using sunlight. The leaves are green because of chlorophyll.' });
+      expect((await request(app).post('/api/v2/ai/ocr').set(auth).send({ image: 'http://evil/x.png' })).statusCode).toBe(400);
+
+      global.fetch = jest.fn(async () => chatReply(JSON.stringify({ title: 'Plants', short_summary: 'Plants make food in their leaves.',
+        detailed_summary: ['Plants make food in their leaves using sunlight.'], key_points: ['The leaves are green because of chlorophyll.'] })));
+      const notes = 'Plants make food in their leaves using sunlight. The leaves are green because of chlorophyll. '
+        + 'Roots absorb water and minerals from the soil for the whole plant.';
+      const r = await request(app).post('/api/v2/ai/summarize').set(auth).send({ text: notes, fileName: 'plants.png' });
       expect(r.statusCode).toBe(200);
-      expect(r.body.data).toMatchObject({ summary: 'Plants make food in leaves.', provider: 'huggingface' });
-      // The token is never echoed to the client.
+      expect(r.body.data).toMatchObject({ short_summary: 'Plants make food in their leaves.', provider: 'huggingface' });
       expect(JSON.stringify(r.body)).not.toContain('hf_test');
+
+      const unreadable = await request(app).post('/api/v2/ai/summarize').set(auth).send({ text: 'xq zzk ### 0O0 l1l ||| ~~~ ._. qq ### ~~ zz' });
+      expect(unreadable.statusCode).toBe(422);
+      expect(unreadable.body.code).toBe('UNREADABLE');
+
+      global.fetch = jest.fn(async () => fail(429, '0'));
+      const limited = await request(app).post('/api/v2/ai/summarize').set(auth).send({ text: notes });
+      expect(limited.statusCode).toBe(429);
+      expect(limited.body.code).toBe('AI_RATE_LIMITED');
     });
   });
 });

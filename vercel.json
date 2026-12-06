@@ -5,7 +5,7 @@
   "functions": {
     "api/v2/[...path].js": {
       "memory": 1024,
-      "maxDuration": 30,
+      "maxDuration": 60,
       "includeFiles": "{taleemplus_backend/prisma/**,taleemplus_backend/generated/**,node_modules/@prisma/client/**}"
     },
     "api/v1/[...path].js": {
