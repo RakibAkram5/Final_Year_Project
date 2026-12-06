@@ -1,6 +1,6 @@
 {
   "name": "taleemplus-backend",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "releaseDate": "2026-12-06",
   "description": "Node.js Express REST API backend with PostgreSQL and Prisma ORM for TaleemPlus",
   "main": "src/server.js",
