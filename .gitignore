@@ -77,4 +77,4 @@ DEMO_LOGIN_CREDENTIALS.md
 .claude/settings.local.json
 
 # Demo seed credentials (dev-only, never commit)
-DEMO_SEED_CREDENTIALS.csv
+DEMO_SEED_CREDENTIALS*.csv
