@@ -89,7 +89,7 @@ class QuizService {
             'marksPerShort': marksPerShort,
             'marksPerLong': marksPerLong,
           },
-          timeout: const Duration(seconds: 70));
+          timeout: const Duration(seconds: 290));
       final items = (res is Map ? res['items'] : null) as List?;
       if (items == null) {
         return const AiPaperItems.failed(

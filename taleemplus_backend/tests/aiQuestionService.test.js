@@ -76,6 +76,51 @@ describe('aiQuestionService', () => {
     });
   });
 
+  describe('generateItems under the free-tier rate limit', () => {
+    beforeEach(() => { process.env.AI_API_KEY = 'gsk_test'; });
+    const mcqs = (n, offset = 0) => ({ items: Array.from({ length: n }, (_, i) => ({ type: 'mcq', text: `Question number ${offset + i} about topic ${offset + i} unique${offset + i}?`,
+      options: [`a${i}`, `b${i}`, `c${i}`, `d${i}`], correctIndex: i % 4, explanation: 'because', difficulty: 'Easy' })) });
+
+    it('generates types one after another in batches that fit one request', async () => {
+      let active = 0; let maxActive = 0; let offset = 0;
+      global.fetch = jest.fn(async (url, o) => {
+        active += 1; maxActive = Math.max(maxActive, active);
+        await new Promise((r) => setTimeout(r, 5));
+        active -= 1;
+        const content = JSON.parse(o.body).messages.at(-1).content;
+        const n = Number(content.match(/Write exactly (\d+)/)[1]);
+        if (content.includes('short-answer')) return chatReply(JSON.stringify({ items: Array.from({ length: n }, (_, i) => ({ type: 'short', text: `Short question ${i} on gravity topic${i}?`, answer: `Answer ${i} gravity.` })) }));
+        const reply = mcqs(n, offset); offset += n;
+        return chatReply(JSON.stringify(reply));
+      });
+      const { items, report } = await load().generateItems({ subject: 'Physics', mcqCount: 23, shortCount: 2, longCount: 0 });
+      expect(maxActive).toBe(1);
+      const asked = global.fetch.mock.calls.map(([, o]) => Number(JSON.parse(o.body).messages.at(-1).content.match(/Write exactly (\d+)/)[1]));
+      expect(Math.max(...asked)).toBeLessThanOrEqual(10);
+      expect(report.produced).toEqual({ mcq: 23, short: 2, long: 0 });
+      expect(items).toHaveLength(25);
+    });
+
+    it('extracts the key content of a long source first and checks grounding against the full source', async () => {
+      const SOURCE_LONG = Array.from({ length: 300 }, (_, i) => `Section ${i}. Newton's second law says force equals mass times acceleration in case ${i}.`).join('\n\n');
+      global.fetch = jest.fn(async (url, o) => {
+        const content = JSON.parse(o.body).messages.at(-1).content;
+        if (content.startsWith('Part ')) return chatReply("Newton's second law says force equals mass times acceleration.");
+        expect(content).not.toContain("Section 280.");
+        return chatReply(JSON.stringify({ items: [{ type: 'short', text: 'State Newton\'s second law.', answer: 'Force equals mass times acceleration.' }] }));
+      });
+      const { report } = await load().generateItems({ subject: 'Physics', mcqCount: 0, shortCount: 1, longCount: 0, sourceText: SOURCE_LONG });
+      expect(report).toMatchObject({ source_condensed: true, grounded_in_source: true, produced: { short: 1 } });
+    });
+
+    it('rejects a source above the size cap', async () => {
+      global.fetch = jest.fn();
+      await expect(load().generateItems({ subject: 'Physics', mcqCount: 1, sourceText: 'word '.repeat(20000) }))
+        .rejects.toMatchObject({ code: 'DOCUMENT_TOO_LARGE', status: 413 });
+      expect(global.fetch).not.toHaveBeenCalled();
+    });
+  });
+
   describe('generateItems', () => {
     const SOURCE = 'Force equals mass times acceleration. The unit of force is the newton. Friction opposes motion between '
       + 'surfaces in contact. Inertia is the tendency of a body to resist a change in its state of motion. '.repeat(2);

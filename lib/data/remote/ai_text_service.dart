@@ -245,7 +245,8 @@ class AiTextService {
   static String friendlyError(String? code, String message) => switch (code) {
         'UNREADABLE' => message,
         'AI_TIMEOUT' || 'TIMEOUT' => timeoutMessage,
-        'DOCUMENT_TOO_LARGE' => tooLargeMessage,
+        'DOCUMENT_TOO_LARGE' =>
+          message.startsWith('Document too large') ? message : tooLargeMessage,
         'AI_RATE_LIMITED' =>
           'The AI service is busy right now. Please try again in a minute.',
         'AI_QUOTA' =>
@@ -302,7 +303,7 @@ class AiTextService {
             'language': language,
             if (fileName != null) 'fileName': fileName,
           },
-          timeout: const Duration(seconds: 65));
+          timeout: const Duration(seconds: 290));
       if (res is! Map) throw ApiException('Unexpected summary response.');
       _ok();
       return StudySummary.fromJson(res);

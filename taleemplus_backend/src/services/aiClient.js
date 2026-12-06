@@ -87,6 +87,46 @@ function estimateTokens(text) {
 const messagesTokens = (messages) => messages.reduce((n, m) => n + estimateTokens(
   typeof m.content === 'string' ? m.content : JSON.stringify(m.content)) + 4, 0);
 
+/**
+ * Per-provider token budget, from the provider's rate-limit headers
+ * (x-ratelimit-remaining-tokens / x-ratelimit-reset-tokens, as Groq sends
+ * them). It is kept per server instance, which is enough to avoid sending a
+ * request that is certain to be refused.
+ */
+const rateState = new Map();
+
+/** "7.66s", "2m59.56s", "120ms", "1h2m" or plain seconds → milliseconds. */
+function parseDuration(value) {
+  const s = String(value ?? '').trim();
+  if (!s) return null;
+  if (/^\d+(\.\d+)?$/.test(s)) return Number(s) * 1000;
+  let ms = 0;
+  let matched = false;
+  for (const [, n, unit] of s.matchAll(/(\d+(?:\.\d+)?)(ms|h|m|s)/g)) {
+    matched = true;
+    ms += Number(n) * { ms: 1, s: 1000, m: 60000, h: 3600000 }[unit];
+  }
+  return matched ? ms : null;
+}
+
+function recordRate(name, headers) {
+  if (!headers || typeof headers.get !== 'function') return;
+  const raw = headers.get('x-ratelimit-remaining-tokens');
+  const remaining = Number(raw);
+  if (raw === null || raw === undefined || !Number.isFinite(remaining)) return;
+  const reset = parseDuration(headers.get('x-ratelimit-reset-tokens'));
+  rateState.set(name, { remaining, resetAt: Date.now() + (reset ?? 60000) });
+}
+
+/** How long to wait before `need` tokens fit the provider's budget (0 = now). */
+function waitFor(name, need) {
+  const st = rateState.get(name);
+  if (!st || st.remaining >= need) return 0;
+  const wait = st.resetAt - Date.now();
+  if (wait <= 0) { rateState.delete(name); return 0; }
+  return wait + 250;
+}
+
 /** An AI failure with an HTTP status and a stable code for the client. */
 const aiError = (message, status = 502, code = 'AI_ERROR') => Object.assign(new Error(message), { status, code });
 
@@ -105,7 +145,7 @@ const tooLargeError = () => aiError(TOO_LARGE_MESSAGE, 413, 'DOCUMENT_TOO_LARGE'
  * 429 is not retried here: the router decides whether to wait or to switch
  * provider.
  */
-async function post(url, body, { auth, deadline = Date.now() + 55000 } = {}) {
+async function post(url, body, { auth, deadline = Date.now() + 55000, onHeaders } = {}) {
   let lastError;
   for (let attempt = 0; attempt <= retries(); attempt += 1) {
     const remaining = deadline - Date.now();
@@ -119,6 +159,7 @@ async function post(url, body, { auth, deadline = Date.now() + 55000 } = {}) {
         headers: { Authorization: `Bearer ${auth}`, 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
       });
+      if (onHeaders) onHeaders(response.headers);
       const data = await response.json().catch(() => null);
       if (response.ok) return data;
       const status = response.status;
@@ -128,9 +169,10 @@ async function post(url, body, { auth, deadline = Date.now() + 55000 } = {}) {
       // 413: the request is bigger than the provider accepts, so retrying cannot help.
       if (status === 413) throw Object.assign(tooLargeError(), { fatal: true });
       if (status === 429) {
-        const after = Number(response.headers.get('retry-after'));
+        const header = response.headers.get('retry-after');
+        const after = header === null || header === undefined || header === '' ? NaN : Number(header);
         throw Object.assign(aiError('The AI service is busy right now. Please try again in a minute.', 429, 'AI_RATE_LIMITED'),
-          { fatal: true, retryAfterMs: Number.isFinite(after) && after > 0 ? after * 1000 : null });
+          { fatal: true, retryAfterMs: Number.isFinite(after) && after >= 0 ? after * 1000 : null });
       }
       lastError = aiError(`The AI provider returned ${status}.`, status === 503 ? 503 : 502,
         status === 400 || status === 404 || status === 422 ? 'AI_BAD_REQUEST' : 'AI_ERROR');
@@ -158,7 +200,8 @@ async function chatOnce(p, messages, { temperature, maxTokens, deadline }) {
   // gpt-oss is a reasoning model: reasoning tokens count against max_tokens and
   // the rate limit, and these tasks need little of it.
   if (p.name === 'groq' && /gpt-oss/.test(model)) body.reasoning_effort = 'low';
-  const data = await post(`${p.base().replace(/\/+$/, '')}/chat/completions`, body, { auth: p.key(), deadline });
+  const data = await post(`${p.base().replace(/\/+$/, '')}/chat/completions`, body,
+    { auth: p.key(), deadline, onHeaders: (h) => recordRate(p.name, h) });
   const content = stripThinking(data?.choices?.[0]?.message?.content);
   if (!content) throw aiError('The AI returned an empty answer.', 502, 'AI_EMPTY');
   return { content, provider: p.name, model };
@@ -184,18 +227,36 @@ async function chat(messages, { temperature = 0.2, maxTokens = 1800, deadline = 
   order = order.filter((p) => need <= p.maxRequestTokens());
   if (!order.length) throw tooLargeError();
   let lastError;
-  for (const p of order) {
-    if (lastError && deadline - Date.now() < 5000) break;
-    try {
-      const result = await chatOnce(p, messages, { temperature, maxTokens, deadline });
-      if (meta) Object.assign(meta, { provider: result.provider, model: result.model });
-      return result.content;
-    } catch (error) {
-      lastError = error;
-      if (!FALLBACK_CODES.has(error.code)) break;
+  for (let i = 0; i < order.length; i += 1) {
+    const p = order[i];
+    const last = i === order.length - 1;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const left = deadline - Date.now();
+      if (left < 5000) throw lastError || timeoutError();
+      // Wait for the token budget to reset, unless another provider can answer now.
+      let wait = waitFor(p.name, need);
+      if (wait > 3000 && !last) break;
+      if (wait > left - 8000) {
+        lastError = lastError || aiError('The AI service is busy right now. Please try again in a minute.', 429, 'AI_RATE_LIMITED');
+        break;
+      }
+      if (wait > 0) await sleep(wait);
+      try {
+        const result = await chatOnce(p, messages, { temperature, maxTokens, deadline });
+        if (meta) Object.assign(meta, { provider: result.provider, model: result.model });
+        return result.content;
+      } catch (error) {
+        lastError = error;
+        if (!FALLBACK_CODES.has(error.code)) throw error;
+        if (error.code !== 'AI_RATE_LIMITED' || !last) break;
+        // Last provider and rate-limited: back off until its reset, then retry.
+        wait = error.retryAfterMs ?? (waitFor(p.name, need) || 2000 * (attempt + 1));
+        if (wait > deadline - Date.now() - 8000) break;
+        await sleep(wait);
+      }
     }
   }
-  throw lastError;
+  throw lastError || timeoutError();
 }
 
 /** Extracts the first JSON object from a model reply (handles code fences and prose). */
@@ -278,5 +339,6 @@ module.exports = {
   isConfigured, hasHuggingFace, provider, describe, aiError, timeoutError, tooLargeError,
   TIMEOUT_MESSAGE, TOO_LARGE_MESSAGE,
   chat, chatJson, vision, similarity, parseJsonObject, estimateTokens, maxRequestTokens, providerByName,
+  parseDuration, _rateState: rateState,
   chatModel, visionModel, embedModel,
 };

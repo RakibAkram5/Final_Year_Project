@@ -109,8 +109,27 @@ describe('AI text pipelines', () => {
         await expect(hf().chat([{ role: 'user', content: 'word '.repeat(9000) }])).rejects.toMatchObject({ code: 'DOCUMENT_TOO_LARGE', status: 413 });
       });
 
+      it('reads Groq rate-limit headers and sends the next request to Gemini instead of waiting', async () => {
+        expect(hf().parseDuration('2m59.56s')).toBe(179560);
+        expect(hf().parseDuration('120ms')).toBe(120);
+        const limited = { ok: true, status: 200, json: async () => ({ choices: [{ message: { content: 'groq' } }] }),
+          headers: { get: (h) => ({ 'x-ratelimit-remaining-tokens': '40', 'x-ratelimit-reset-tokens': '45s' })[h] ?? null } };
+        global.fetch = jest.fn(async (url) => (isGemini(url) ? chatReply('gemini') : limited));
+        const client = hf();
+        expect(await client.chat([{ role: 'user', content: 'x' }])).toBe('groq');
+        expect(await client.chat([{ role: 'user', content: 'x' }])).toBe('gemini');
+        expect(global.fetch).toHaveBeenCalledTimes(2);
+      });
+
+      it('with Groq alone, backs off on 429 using Retry-After and then succeeds', async () => {
+        delete process.env.GEMINI_API_KEY;
+        global.fetch = jest.fn().mockResolvedValueOnce(fail(429, '0')).mockResolvedValueOnce(chatReply('after wait'));
+        expect(await hf().chat([{ role: 'user', content: 'x' }])).toBe('after wait');
+        expect(global.fetch).toHaveBeenCalledTimes(2);
+      });
+
       it('reports the last error when every provider fails', async () => {
-        global.fetch = jest.fn(async (url) => (isGemini(url) ? fail(429) : fail(503)));
+        global.fetch = jest.fn(async (url) => (isGemini(url) ? fail(429, '0') : fail(503)));
         await expect(hf().chat([{ role: 'user', content: 'x' }])).rejects.toMatchObject({ code: 'AI_RATE_LIMITED' });
       });
     });
@@ -169,6 +188,50 @@ describe('AI text pipelines', () => {
       expect(body.messages[0].content[0]).toEqual({ type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } });
       global.fetch = jest.fn(async () => chatReply('NO_READABLE_TEXT'));
       expect(await load().ocrImage('data:image/png;base64,AAAA')).toMatchObject({ text: '', readable: false });
+    });
+  });
+
+  describe('long documents', () => {
+    const para = (i) => `Chapter ${i}. The operating system manages memory, processes and files for program number ${i}. `
+      + 'It schedules the processor between programs and keeps track of every file on the disk. ';
+    const LONG = Array.from({ length: 140 }, (_, i) => para(i + 1)).join('\n\n'); // ~25k chars
+    const summary = JSON.stringify({ title: 'Operating system chapters', short_summary: 'The operating system manages memory, processes and files.',
+      detailed_summary: ['The operating system schedules the processor between programs.'], key_points: ['It keeps track of every file on the disk.'] });
+    beforeEach(() => { delete process.env.HF_API_TOKEN; process.env.AI_API_KEY = 'gsk_test'; });
+
+    it('with Groq alone, extracts key content chunk by chunk (one at a time), then summarizes', async () => {
+      let active = 0; let maxActive = 0;
+      global.fetch = jest.fn(async (url, o) => {
+        active += 1; maxActive = Math.max(maxActive, active);
+        await new Promise((r) => setTimeout(r, 5));
+        active -= 1;
+        const prompt = JSON.parse(o.body).messages.at(-1).content;
+        return chatReply(prompt.startsWith('Part ') ? 'The operating system manages memory, processes and files.' : summary);
+      });
+      const r = await load().summarize(LONG);
+      const prompts = global.fetch.mock.calls.map(([, o]) => JSON.parse(o.body).messages.at(-1).content);
+      expect(prompts.filter((p) => p.startsWith('Part ')).length).toBeGreaterThanOrEqual(2);
+      expect(prompts.at(-1)).toContain('Return exactly this JSON shape');
+      for (const [, o] of global.fetch.mock.calls) expect(hf().estimateTokens(o.body)).toBeLessThan(7500);
+      expect(maxActive).toBe(1);
+      expect(r).toMatchObject({ condensed: true, truncated: false, key_points: ['It keeps track of every file on the disk.'] });
+    });
+
+    it('with Gemini, reads the whole long document in one request', async () => {
+      process.env.GEMINI_API_KEY = 'gem_test';
+      global.fetch = jest.fn(async () => chatReply(summary));
+      const r = await load().summarize(LONG);
+      expect(global.fetch).toHaveBeenCalledTimes(1);
+      expect(global.fetch.mock.calls[0][0]).toContain('generativelanguage.googleapis.com');
+      expect(r).toMatchObject({ condensed: false, provider: 'gemini' });
+    });
+
+    it('rejects documents above the size cap with a friendly DOCUMENT_TOO_LARGE message', async () => {
+      global.fetch = jest.fn();
+      const huge = Array.from({ length: 300 }, (_, i) => para(i)).join('\n\n');
+      await expect(load().summarize(huge)).rejects.toMatchObject({ status: 413, code: 'DOCUMENT_TOO_LARGE',
+        message: expect.stringMatching(/^Document too large \(.*characters\)\. Please upload at most about 15 pages/) });
+      expect(global.fetch).not.toHaveBeenCalled();
     });
   });
 

@@ -33,6 +33,7 @@ const status = (req, res) => res.json({ success: true, data: {
   semantic_similarity: hf.hasHuggingFace(),
   ocr: hf.hasHuggingFace(),
   generate: aiQuestionService.isConfigured(),
+  max_document_chars: hf.isConfigured() ? aiText.maxDocumentChars() : null,
   ...hf.describe(),
 } });
 
@@ -54,7 +55,7 @@ const ocr = async (req, res, next) => {
 };
 
 const summarizeBody = z.object({
-  text: z.string().trim().min(40, 'Provide at least a few sentences of text.').max(120000),
+  text: z.string().trim().min(40, 'Provide at least a few sentences of text.').max(400000),
   language: z.enum(['auto', 'en', 'ur']).default('auto'),
   fileName: z.string().trim().max(200).optional(),
 });
