@@ -403,6 +403,7 @@ class StudentRiskSummary {
   final double overdueAmount;
   final List<String> concerns;
   final String primaryAction;
+  final bool isDemo; // seeded demo/test record
 
   const StudentRiskSummary({
     required this.studentId,
@@ -420,6 +421,7 @@ class StudentRiskSummary {
     this.overdueAmount = 0,
     this.concerns = const [],
     this.primaryAction = '',
+    this.isDemo = false,
   });
 
   factory StudentRiskSummary.fromJson(Map<String, dynamic> j) =>
@@ -439,6 +441,7 @@ class StudentRiskSummary {
         overdueAmount: _double(j['overdue_amount']) ?? 0,
         concerns: _list(j['concerns']).map((e) => '$e').toList(),
         primaryAction: _str(j['primary_action']),
+        isDemo: j['is_demo'] == true,
       );
 }
 
@@ -607,6 +610,7 @@ class StudentRiskDetail {
         attendancePct: pAtt['judged'] == true ? _double(pAtt['pct']) : null,
         assessments: _int(p['assessments']) ?? 0,
         overdueAmount: _double(_map(p['fees'])['overdue_amount']) ?? 0,
+        isDemo: p['is_demo'] == true,
       ),
       concerns:
           _list(p['concerns']).map((e) => Concern.fromJson(_map(e))).toList(),

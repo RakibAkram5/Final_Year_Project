@@ -177,3 +177,21 @@ describe('model reliability is described in plain language', () => {
     expect(insights.describeModel('fee', null, new Error('down'))).toMatchObject({ active: false, summary: expect.stringMatching(/temporarily unavailable/) });
   });
 });
+
+describe('demo vs real data is distinguished', () => {
+  it('counts seeded demo students and says so in the dashboard', () => {
+    const records = { students: [{ id: 'd', fullName: 'Demo', isDemo: true }, { id: 'r', fullName: 'Real' }], marks: [], challans: [], attendance: [] };
+    const profiles = insights.buildProfiles(records, {}, NOW);
+    expect(profiles.map((p) => p.is_demo)).toEqual([true, false]);
+    expect(insights.summarize(profiles[0]).is_demo).toBe(true);
+    const d = insights.buildDashboard({ records, profiles, models: { academic: OFF, fee: OFF }, now: NOW });
+    expect(d.data_sources).toEqual({ demo_students: 1, real_students: 1 });
+    expect(d.notes).toEqual(expect.arrayContaining([expect.stringMatching(/^1 of 2 students in this view are seeded demo records/)]));
+  });
+
+  it('states holdout size and demo share of a model trained with evaluation metadata', () => {
+    const fee = insights.describeModel('fee', { status: 'PRODUCTION', metadata: { metrics: {
+      metrics: { roc_auc: 0.677 }, evaluation: { validation_rows: 120, demo_share: 0.97 } } } });
+    expect(fee.summary).toMatch(/Tested on 120 later records it had not seen\. 97% of its training data comes from seeded demo students/);
+  });
+});

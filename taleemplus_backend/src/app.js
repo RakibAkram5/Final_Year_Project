@@ -21,6 +21,7 @@ const resourceRoutes = require('./routes/resourceRoutes');
 const notificationRoutes = require('./routes/notificationRoutes');
 const timetableRoutes = require('./routes/timetableRoutes');
 const mlRoutes = require('./routes/mlRoutes');
+const aiRoutes = require('./routes/aiRoutes');
 const fileRoutes = require('./routes/fileRoutes');
 const assignmentRoutes = require('./routes/assignmentRoutes');
 const reportRoutes = require('./routes/reportRoutes');
@@ -124,6 +125,7 @@ app.use('/api/v2', resourceRoutes);
 app.use('/api/v2', notificationRoutes);
 app.use('/api/v2/timetable', timetableRoutes);
 app.use('/api/v2/admin/ml', mlRoutes);
+app.use('/api/v2/ai', aiRoutes);
 
 // Backward compatibility v1 Routes. v1 is deprecated and exists only for
 // already-released clients; new work targets v2.

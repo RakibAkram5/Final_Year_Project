@@ -22,7 +22,15 @@ const baseUrl = () =>
 const model = () => process.env.AI_MODEL || 'anthropic/claude-sonnet-5-5';
 const timeoutMs = () => Number(process.env.AI_TIMEOUT_MS || 45000);
 
-const isConfigured = () => Boolean(apiKey().trim());
+const hf = require('./hfClient');
+
+// Provider order: an explicitly configured gateway key (AI_API_KEY) keeps the
+// original behaviour; otherwise a Hugging Face token (HF_API_TOKEN) enables the
+// Hugging Face router. With neither, the client uses its offline generator.
+const useGateway = () => Boolean(apiKey().trim());
+const isConfigured = () => useGateway() || hf.isConfigured();
+const provider = () => (useGateway() ? 'gateway' : (hf.isConfigured() ? 'huggingface' : null));
+const MAX_SOURCE_CHARS = 12000;
 
 const VALID_TYPES = new Set(['mcq', 'short', 'long']);
 
@@ -72,8 +80,10 @@ const buildPrompt = (config) => {
     difficulty = 'Medium',
     mcqCount = 10,
     shortCount = 8,
-    longCount = 3
+    longCount = 3,
+    sourceText = ''
   } = config;
+  const source = String(sourceText || '').trim().slice(0, MAX_SOURCE_CHARS);
 
   const chapterLine = chapters.length
     ? `Chapters/topics to cover: ${chapters.join(', ')}.`
@@ -101,7 +111,14 @@ const buildPrompt = (config) => {
         `or marking guideline","keywords":["..."],"difficulty":"Easy|Medium|Hard"}]}\n` +
         `Rules: every mcq has exactly 4 options and a correctIndex 0-3; short ` +
         `and long items omit options/correctIndex but include a concise model ` +
-        `answer. Use Pakistani educational terminology. Do not repeat questions.`
+        `answer. Use Pakistani educational terminology. Do not repeat questions.` +
+        (source
+          ? '\n\nSOURCE MATERIAL (from the teacher\'s uploaded document). Base ' +
+            'every question and answer ONLY on this material; if it does not ' +
+            'support a question type, produce fewer items rather than inventing ' +
+            'facts. Write in the same language as the material.\n<<<\n' +
+            source + '\n>>>'
+          : '')
     }
   ];
 };
@@ -131,6 +148,10 @@ const parseContent = (content) => {
  * callers should check `isConfigured()` first.
  */
 const generateItems = async (config) => {
+  if (!useGateway()) {
+    const content = await hf.chat(buildPrompt(config), { temperature: 0.4, maxTokens: 3500, json: true });
+    return parseContent(content);
+  }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs());
   try {
@@ -167,4 +188,4 @@ const generateItems = async (config) => {
   }
 };
 
-module.exports = { isConfigured, generateItems, sanitizeItems, parseContent };
+module.exports = { isConfigured, provider, generateItems, sanitizeItems, parseContent, buildPrompt };

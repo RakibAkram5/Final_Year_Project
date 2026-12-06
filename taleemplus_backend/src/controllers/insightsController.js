@@ -31,7 +31,7 @@ async function loadRecords(academyId, now) {
   const [students, marks, challans, attendance] = await Promise.all([
     prisma.user.findMany({
       where: student,
-      select: { id: true, fullName: true, rollNumber: true,
+      select: { id: true, fullName: true, rollNumber: true, extraInfo: true,
         sectionEnrollments: { select: { rollNumber: true, section: { select: { id: true, academyId: true, className: true, program: true, section: true } } } } },
       orderBy: { fullName: 'asc' },
     }),
@@ -55,6 +55,8 @@ async function loadRecords(academyId, now) {
   return {
     students: students.map((s) => ({
       id: s.id, fullName: s.fullName, rollNumber: s.rollNumber,
+      // Seeded demo/test accounts carry a `demo-seed-*` marker (same rule as the app).
+      isDemo: String(s.extraInfo || '').startsWith('demo-seed'),
       sections: s.sectionEnrollments
         .filter((e) => e.section && e.section.academyId === academyId)
         .map((e) => ({ id: e.section.id, label: sectionLabel(e.section), rollNumber: e.rollNumber }))

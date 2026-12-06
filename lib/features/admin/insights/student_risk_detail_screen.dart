@@ -104,6 +104,9 @@ class _StudentRiskDetailScreenState extends State<StudentRiskDetailScreen> {
                               fontWeight: FontWeight.w800)),
                       StatusPill(riskLabel(s.risk), p.risk(s.risk),
                           icon: riskIcon(s.risk)),
+                      if (s.isDemo)
+                        StatusPill('Demo record', p.neutral,
+                            icon: Icons.science_outlined),
                     ],
                   ),
                   const SizedBox(height: 4),

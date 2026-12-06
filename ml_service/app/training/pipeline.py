@@ -18,7 +18,7 @@ from sklearn.linear_model import LogisticRegression, LinearRegression
 from sklearn.metrics import (accuracy_score, confusion_matrix, f1_score,
                              mean_absolute_error, mean_squared_error,
                              precision_score, r2_score, recall_score,
-                             roc_auc_score, average_precision_score)
+                             roc_auc_score, average_precision_score, brier_score_loss)
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
@@ -78,6 +78,15 @@ def _atomic_json(path: Path, data: dict):
             os.unlink(name)
 
 
+def _evaluation(train_df: pd.DataFrame, valid_df: pd.DataFrame, df: pd.DataFrame) -> dict:
+    """Context needed to read the validation metrics honestly."""
+    info = {"training_rows": int(len(train_df)), "validation_rows": int(len(valid_df)),
+            "split": "chronological (every validation row is later than every training row)"}
+    if "is_demo" in df:
+        info["demo_share"] = round(float(pd.to_numeric(df["is_demo"], errors="coerce").fillna(0).mean()), 4)
+    return info
+
+
 def train(model_name: str, rows: list[dict], artifact_root: Path, academy_key: str,
           minimum: int = 100, history_file: Path | None = None):
     if len(rows) < minimum:
@@ -117,11 +126,18 @@ def train(model_name: str, rows: list[dict], artifact_root: Path, academy_key: s
             metrics = {"roc_auc": float(roc_auc_score(yv, prob)), "pr_auc": float(average_precision_score(yv, prob)),
                        "precision": float(precision_score(yv, pred, zero_division=0)),
                        "recall": float(recall_score(yv, pred, zero_division=0)), "f1": float(f1_score(yv, pred, zero_division=0)),
-                       "accuracy": float(accuracy_score(yv, pred)), "confusion_matrix": confusion_matrix(yv, pred).tolist()}
+                       "accuracy": float(accuracy_score(yv, pred)), "confusion_matrix": confusion_matrix(yv, pred).tolist(),
+                       # Probability quality: lower is better; class-balanced weights
+                       # make probabilities uncalibrated, which this exposes.
+                       "brier": float(brier_score_loss(yv, prob))}
             results.append((metrics["roc_auc"], name, estimator, metrics))
         _, selected, estimator, metrics = max(results, key=lambda item: item[0])
         final = Pipeline([("preprocess", prep), ("model", estimator)]).fit(df[features], df[target].astype(int))
-        metric_payload = {"selected": selected, "metrics": metrics, "candidates": [{"name": n, "metrics": m} for _, n, _, m in results]}
+        positive_rate = float(yv.mean())
+        metric_payload = {"selected": selected, "metrics": metrics, "candidates": [{"name": n, "metrics": m} for _, n, _, m in results],
+                          "evaluation": {**_evaluation(train_df, valid_df, df),
+                                         "validation_positive_rate": round(positive_rate, 4),
+                                         "majority_class_accuracy": round(max(positive_rate, 1 - positive_rate), 4)}}
     elif model_name == "performance":
         features, target = PERFORMANCE_FEATURES, "target"
         train_df, valid_df = _time_split(df, "target_date")
@@ -139,7 +155,8 @@ def train(model_name: str, rows: list[dict], artifact_root: Path, academy_key: s
             results.append((rmse, name, estimator, {"mae": float(mean_absolute_error(valid_df[target], pred)), "rmse": rmse, "r2": float(r2_score(valid_df[target], pred))}))
         _, selected, estimator, metrics = min(results, key=lambda item: item[0])
         final = Pipeline([("preprocess", prep), ("model", estimator)]).fit(df[features], df[target])
-        metric_payload = {"selected": selected, "metrics": metrics, "candidates": [{"name": n, "metrics": m} for _, n, _, m in results]}
+        metric_payload = {"selected": selected, "metrics": metrics, "candidates": [{"name": n, "metrics": m} for _, n, _, m in results],
+                          "evaluation": _evaluation(train_df, valid_df, df)}
     else:
         raise ValueError("Unknown model name")
 

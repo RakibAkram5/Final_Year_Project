@@ -1,9 +1,7 @@
-import 'dart:io';
-import 'package:flutter/foundation.dart';
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:printing/printing.dart';
 import 'package:provider/provider.dart';
-import 'package:google_mlkit_text_recognition/google_mlkit_text_recognition.dart';
 import 'package:image_picker/image_picker.dart';
 
 import '../../../core/theme/app_colors.dart';
@@ -22,6 +20,8 @@ import '../../../widgets/app_widgets.dart';
 import '../../../widgets/gradient_background.dart';
 import '../../../widgets/web/web_nav_items.dart';
 import '../../../widgets/web/web_shell.dart';
+import '../../ocr/engine/ocr_engine.dart';
+import '../../ocr/services/document_text_extractor.dart';
 
 /// Professional Pakistani examination-paper generator.
 ///
@@ -45,6 +45,7 @@ class _ExamPaperGeneratorScreenState extends State<ExamPaperGeneratorScreen> {
   final _timeCtrl = TextEditingController(text: '2 hours');
   final _chaptersCtrl = TextEditingController();
   final _sourceCtrl = TextEditingController();
+  final _extractor = DocumentTextExtractor();
   final _targetCtrl = TextEditingController();
 
   final _mcqCountCtrl = TextEditingController(text: '10');
@@ -98,6 +99,7 @@ class _ExamPaperGeneratorScreenState extends State<ExamPaperGeneratorScreen> {
     ]) {
       c.dispose();
     }
+    _extractor.dispose();
     super.dispose();
   }
 
@@ -185,6 +187,7 @@ class _ExamPaperGeneratorScreenState extends State<ExamPaperGeneratorScreen> {
           mcqCount: config.mcqCount,
           shortCount: shortCount,
           longCount: config.longCount,
+          sourceText: config.sourceText,
         );
         if (items == null) {
           _snack('AI generation is not available — using offline generator.');
@@ -220,47 +223,158 @@ class _ExamPaperGeneratorScreenState extends State<ExamPaperGeneratorScreen> {
     }
   }
 
+  /// Image, PDF or DOCX → source text, on mobile and web alike.
   Future<void> _scanSource() async {
-    if (kIsWeb) {
-      _snack('Scanning is available on the mobile app. Paste notes instead.',
-          error: true);
-      return;
-    }
-    final picker = ImagePicker();
+    final choice = await showModalBottomSheet<String>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          ListTile(
+              leading: const Icon(Icons.camera_alt_rounded),
+              title: const Text('Take a photo'),
+              onTap: () => Navigator.pop(ctx, 'camera')),
+          ListTile(
+              leading: const Icon(Icons.image_rounded),
+              title: const Text('Choose an image'),
+              onTap: () => Navigator.pop(ctx, 'gallery')),
+          ListTile(
+              leading: const Icon(Icons.upload_file_rounded),
+              title: const Text('Upload a PDF or DOCX'),
+              onTap: () => Navigator.pop(ctx, 'file')),
+        ]),
+      ),
+    );
+    if (choice == null || !mounted) return;
     final session = context.read<SessionProvider>();
     session.suppressBackgroundLogout();
-    XFile? file;
+    SourceFile? file;
     try {
-      file = await picker.pickImage(source: ImageSource.camera);
-    } catch (_) {
-      try {
-        file = await picker.pickImage(source: ImageSource.gallery);
-      } catch (_) {}
+      file = switch (choice) {
+        'camera' => await DocumentTextExtractor.pickImage(ImageSource.camera),
+        'gallery' => await DocumentTextExtractor.pickImage(ImageSource.gallery),
+        _ => await DocumentTextExtractor.pickDocument(includeImages: false),
+      };
+    } catch (e) {
+      _snack('Could not open the file: $e', error: true);
     } finally {
       session.resumeBackgroundLogoutTracking();
     }
-    if (file == null) return;
+    if (file == null || !mounted) return;
+    await addSourceFile(file);
+  }
+
+  /// Extracts [file] into the source-material box (public for tests).
+  Future<void> addSourceFile(SourceFile file) async {
     setState(() => _ocrBusy = true);
     try {
-      final recognizer = TextRecognizer();
-      final text =
-          await recognizer.processImage(InputImage.fromFile(File(file.path)));
-      await recognizer.close();
-      if (text.text.trim().isEmpty) {
-        _snack('No text detected in the image.', error: true);
+      final doc = await _extractor.extract(file,
+          language: _language == 'ur'
+              ? OcrLanguage.englishAndUrdu
+              : OcrLanguage.english);
+      if (doc.isEmpty) {
+        _snack('No text detected in ${file.name}.', error: true);
       } else {
         setState(() {
           _sourceCtrl.text = (_sourceCtrl.text.trim().isEmpty
-              ? text.text
-              : '${_sourceCtrl.text}\n${text.text}');
+              ? doc.text
+              : '${_sourceCtrl.text}\n${doc.text}');
         });
-        _snack('Scanned ${text.text.length} characters into source material.');
+        final pages = doc.pages > 1 ? ' from ${doc.pages} pages' : '';
+        _snack('Added ${doc.text.length} characters$pages to source material.'
+            '${doc.warnings.isEmpty ? '' : ' ${doc.warnings.join(' ')}'}');
       }
     } catch (e) {
-      _snack('Scan failed: $e', error: true);
+      _snack('Could not read ${file.name}: $e', error: true);
     } finally {
       if (mounted) setState(() => _ocrBusy = false);
     }
+  }
+
+  /// Lets the teacher correct a generated question before printing or saving.
+  Future<void> _editQuestion(QuizQuestion q) async {
+    final result = _result;
+    final quiz = result?.quiz;
+    if (result == null || quiz == null) return;
+    final text = TextEditingController(text: q.text);
+    final answer = TextEditingController(text: q.answerText ?? '');
+    final options = [
+      for (final o in q.options ?? const <String>[])
+        TextEditingController(text: o)
+    ];
+    var correct = q.correctIndex ?? 0;
+    final saved = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setLocal) => AlertDialog(
+          backgroundColor: context.appColors.surface,
+          title: const Text('Edit question'),
+          content: SizedBox(
+            width: 520,
+            child: SingleChildScrollView(
+              child: Column(mainAxisSize: MainAxisSize.min, children: [
+                TextField(
+                    controller: text,
+                    minLines: 2,
+                    maxLines: 6,
+                    decoration: const InputDecoration(labelText: 'Question')),
+                if (options.isNotEmpty)
+                  RadioGroup<int>(
+                    groupValue: correct,
+                    onChanged: (v) => setLocal(() => correct = v ?? 0),
+                    child: Column(children: [
+                      for (var i = 0; i < options.length; i++)
+                        Row(children: [
+                          Radio<int>(value: i),
+                          Expanded(
+                              child: TextField(
+                                  controller: options[i],
+                                  decoration: InputDecoration(
+                                      labelText:
+                                          'Option ${String.fromCharCode(65 + i)}'))),
+                        ]),
+                    ]),
+                  ),
+                if (q.type != QuestionType.mcq)
+                  TextField(
+                      controller: answer,
+                      minLines: 2,
+                      maxLines: 6,
+                      decoration: const InputDecoration(
+                          labelText: 'Model answer (answer key)')),
+              ]),
+            ),
+          ),
+          actions: [
+            TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: const Text('CANCEL')),
+            ElevatedButton(
+                onPressed: () => Navigator.pop(ctx, true),
+                child: const Text('SAVE')),
+          ],
+        ),
+      ),
+    );
+    if (saved != true || !mounted || text.text.trim().isEmpty) return;
+    final updated = q.copyWith(
+      text: text.text.trim(),
+      options:
+          options.isEmpty ? null : options.map((c) => c.text.trim()).toList(),
+      correctIndex: options.isEmpty ? null : correct,
+      answerText:
+          q.type == QuestionType.mcq ? q.answerText : answer.text.trim(),
+    );
+    setState(() {
+      _result = GenerationResult(
+        quiz: quiz.copyWith(questions: [
+          for (final item in quiz.questions) item.id == q.id ? updated : item
+        ]),
+        warnings: result.warnings,
+        error: result.error,
+        marks: result.marks,
+        engine: result.engine,
+      );
+    });
   }
 
   Future<void> _runPdf(Future<void> Function() action, String busyLabel) async {
@@ -395,9 +509,9 @@ class _ExamPaperGeneratorScreenState extends State<ExamPaperGeneratorScreen> {
                     labels: const {'en': 'English', 'ur': 'Urdu'})),
           ]),
           if (_language == 'ur')
-            _note('Urdu is selected. Urdu text you add will generate, but the '
-                'bundled fonts render Latin script; Urdu glyphs need the Urdu '
-                'font pack (coming soon) to display correctly in the PDF.'),
+            _note('Urdu is selected: the PDF is laid out right-to-left with an '
+                'Urdu (Naskh) font. The offline question bank is English, so add '
+                'Urdu source material or use AI generation for Urdu questions.'),
         ]),
         _section('SECTION A — MCQs', [
           Row(children: [
@@ -454,7 +568,8 @@ class _ExamPaperGeneratorScreenState extends State<ExamPaperGeneratorScreen> {
                     height: 16,
                     child: CircularProgressIndicator(strokeWidth: 2))
                 : const Icon(Icons.document_scanner_outlined),
-            label: Text(_ocrBusy ? 'Scanning...' : 'Scan page (mobile)'),
+            label: Text(
+                _ocrBusy ? 'Reading...' : 'Scan or upload (image, PDF, DOCX)'),
           ),
         ]),
         const SizedBox(height: 8),
@@ -648,12 +763,25 @@ class _ExamPaperGeneratorScreenState extends State<ExamPaperGeneratorScreen> {
       ));
       for (var i = 0; i < qs.length; i++) {
         final q = qs[i];
-        widgets.add(Padding(
-          padding: const EdgeInsets.only(left: 8, bottom: 4),
-          child: Text(
-            '${i + 1}. ${q.text}',
-            style: TextStyle(
-                color: context.appColors.textSecondary, fontSize: 12.5),
+        widgets.add(InkWell(
+          onTap: () => _editQuestion(q),
+          borderRadius: BorderRadius.circular(6),
+          child: Padding(
+            padding: const EdgeInsets.only(left: 8, bottom: 4, top: 2),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Expanded(
+                  child: Text(
+                    '${i + 1}. ${q.text}',
+                    style: TextStyle(
+                        color: context.appColors.textSecondary, fontSize: 12.5),
+                  ),
+                ),
+                Icon(Icons.edit_outlined,
+                    size: 14, color: context.appColors.textMuted),
+              ],
+            ),
           ),
         ));
       }

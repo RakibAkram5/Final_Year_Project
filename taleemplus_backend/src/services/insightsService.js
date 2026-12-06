@@ -232,6 +232,7 @@ function studentProfile(student, { marks = [], challans = [], attendance = [], f
   return {
     studentId: student.id,
     name: student.fullName,
+    is_demo: Boolean(student.isDemo),
     rollNumber: student.rollNumber || sections.find((s) => s.rollNumber)?.rollNumber || null,
     classLabel,
     sectionIds: sections.map((s) => s.id),
@@ -256,7 +257,7 @@ function studentProfile(student, { marks = [], challans = [], attendance = [], f
 
 /** The compact list-row view of a profile. */
 const summarize = (p) => ({
-  studentId: p.studentId, name: p.name, rollNumber: p.rollNumber, classLabel: p.classLabel, sectionIds: p.sectionIds,
+  studentId: p.studentId, name: p.name, is_demo: p.is_demo, rollNumber: p.rollNumber, classLabel: p.classLabel, sectionIds: p.sectionIds,
   risk: p.risk, performance_band: p.performance_band, average: p.average, assessments: p.assessments,
   attendance_pct: p.attendance.judged ? p.attendance.pct : null, trend: p.trend,
   overdue_amount: p.fees.overdue_amount, fee_risk: p.fee_risk,
@@ -433,21 +434,30 @@ function describeModel(kind, entry, serviceError = null) {
   }
   const meta = entry.metadata || {};
   const metrics = meta.metrics?.metrics || {};
+  // Holdout size and demo share, when the model was trained with that metadata.
+  const evaluation = meta.metrics?.evaluation || {};
+  const context = [
+    evaluation.validation_rows ? `Tested on ${evaluation.validation_rows} later records it had not seen.` : '',
+    typeof evaluation.demo_share === 'number' && evaluation.demo_share > 0
+      ? `${Math.round(evaluation.demo_share * 100)}% of its training data comes from seeded demo students, so real-world reliability is unproven.`
+      : '',
+  ].filter(Boolean).join(' ');
+  const withContext = (text) => (context ? `${text} ${context}` : text);
   if (kind === 'fee') {
     const auc = Number(metrics.roc_auc);
     if (!Number.isFinite(auc)) return { active: true, reliability: 'unverified', summary: 'Active, but its validation results are unavailable — treat it as a hint only.' };
     const reliability = auc >= 0.8 ? 'good' : auc >= 0.7 ? 'moderate' : 'limited';
     return { active: true, reliability, records: meta.records || null,
-      summary: `Tested on past bills, it correctly ranked a late payer above an on-time payer about ${Math.round(auc * 100)} times in 100. `
+      summary: withContext(`Tested on past bills, it correctly ranked a late payer above an on-time payer about ${Math.round(auc * 100)} times in 100. `
         + (reliability === 'limited' ? 'Treat its flags as early-warning hints, not verdicts. ' : '')
-        + 'Results are shown as risk bands; exact percentages are not shown because they are not calibrated.' };
+        + 'Results are shown as risk bands; exact percentages are not shown because they are not calibrated.') };
   }
   const mae = Number(metrics.mae); const r2 = Number(metrics.r2);
   if (!Number.isFinite(mae)) return { active: true, reliability: 'unverified', summary: 'Active, but its validation results are unavailable — treat forecasts as hints only.' };
   const reliability = r2 >= 0.7 ? 'good' : r2 >= 0.4 ? 'moderate' : 'limited';
   return { active: true, reliability, records: meta.records || null,
-    summary: `Tested on past results, forecasts were typically within about ${Math.round(mae)} marks of the actual score. `
-      + (reliability === 'limited' ? 'Treat forecasts as hints only.' : 'Forecasts are indicative and never replace actual results.') };
+    summary: withContext(`Tested on past results, forecasts were typically within about ${Math.round(mae)} marks of the actual score. `
+      + (reliability === 'limited' ? 'Treat forecasts as hints only.' : 'Forecasts are indicative and never replace actual results.')) };
 }
 
 // ---------------------------------------------------------------------------
@@ -485,10 +495,16 @@ function buildDashboard({ records, profiles, models, now = new Date(), scope = {
   if (!marks.length) notes.push('No assessment results are recorded for these students yet.');
   if (!challans.length) notes.push('No fee challans are recorded for these students yet.');
   if (!records.attendance.some((a) => ids.has(a.studentId))) notes.push(`No attendance was marked in the last ${RULES.attendanceWindowDays} days.`);
+  const demoStudents = profiles.filter((p) => p.is_demo).length;
+  if (demoStudents) {
+    notes.push(`${demoStudents} of ${profiles.length} students in this view are seeded demo records; `
+      + 'their marks, attendance and fees are included in these figures and in the AI models.');
+  }
 
   return {
     generated_at: now.toISOString(),
     scope: { sectionId: scope.sectionId || null, students: profiles.length, sections: scope.sections || [] },
+    data_sources: { demo_students: demoStudents, real_students: profiles.length - demoStudents },
     overview: {
       total_students: profiles.length,
       assessed: count((p) => p.assessments > 0),

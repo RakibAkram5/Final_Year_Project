@@ -118,8 +118,10 @@ class PdfGeneratorService {
   // Bundled Unicode font so the paper renders every glyph English papers need
   // (em dashes, ×, ÷, degrees, superscripts, bullets) instead of the built-in
   // Helvetica dropping any character outside Latin-1. Loaded once and cached.
-  // Urdu glyphs need an additional Nastaliq font pack (planned) that would be
-  // added to `fontFallback` here.
+  // Urdu/Arabic-script glyphs come from the bundled Noto Naskh Arabic font
+  // (SIL OFL, assets/fonts/OFL-NotoNaskhArabic.txt) used as a fallback, so a
+  // paper can mix English and Urdu. The pdf package shapes Arabic-script text;
+  // Urdu papers are laid out right-to-left (see [_pageTheme]).
   static pw.ThemeData? _theme;
 
   static Future<pw.ThemeData> _loadTheme() async {
@@ -131,11 +133,15 @@ class PdfGeneratorService {
           pw.Font.ttf(await rootBundle.load('assets/fonts/NotoSans-Bold.ttf'));
       final italic = pw.Font.ttf(
           await rootBundle.load('assets/fonts/NotoSans-Italic.ttf'));
+      final urdu = pw.Font.ttf(
+          await rootBundle.load('assets/fonts/NotoNaskhArabic-Regular.ttf'));
+      final urduBold = pw.Font.ttf(
+          await rootBundle.load('assets/fonts/NotoNaskhArabic-Bold.ttf'));
       _theme = pw.ThemeData.withFont(
         base: base,
         bold: bold,
         italic: italic,
-        fontFallback: [base],
+        fontFallback: [base, urdu, urduBold],
       );
     } catch (e) {
       // Falls back to built-in fonts rather than failing to produce a paper.
@@ -231,7 +237,7 @@ class PdfGeneratorService {
 
     pdf.addPage(
       pw.MultiPage(
-        pageTheme: _pageTheme(theme),
+        pageTheme: _pageTheme(theme, rtl: quiz.language == 'ur'),
         header: (ctx) =>
             ctx.pageNumber == 1 ? pw.SizedBox() : _runningHeader(quiz),
         footer: (ctx) => _footer(ctx),
@@ -282,7 +288,7 @@ class PdfGeneratorService {
 
     pdf.addPage(
       pw.MultiPage(
-        pageTheme: _pageTheme(theme),
+        pageTheme: _pageTheme(theme, rtl: quiz.language == 'ur'),
         header: (ctx) => ctx.pageNumber == 1
             ? pw.SizedBox()
             : _runningHeader(quiz, suffix: 'Answer Key'),
@@ -332,9 +338,11 @@ class PdfGeneratorService {
 
   // ------------------------------ Shared UI ------------------------------
 
-  static pw.PageTheme _pageTheme(pw.ThemeData theme) => pw.PageTheme(
+  static pw.PageTheme _pageTheme(pw.ThemeData theme, {bool rtl = false}) =>
+      pw.PageTheme(
         pageFormat: PdfPageFormat.a4,
         theme: theme,
+        textDirection: rtl ? pw.TextDirection.rtl : pw.TextDirection.ltr,
         margin: const pw.EdgeInsets.fromLTRB(
             _pageMargin, _pageMargin, _pageMargin, _pageMargin + 10),
       );
