@@ -37,7 +37,8 @@ const BATCH = { mcq: 10, short: 10, long: 5 };
 const GENERATION_DEADLINE_MS = 250000;
 const TYPES = ['mcq', 'short', 'long'];
 const DIFFICULTIES = ['Easy', 'Medium', 'Hard'];
-const GROUNDED = 0.55;
+/** Share of an answer's content words that must occur in the source. Long answers explain and connect facts, so they get more room. */
+const GROUNDED = { mcq: 0.55, short: 0.55, long: 0.4 };
 
 const norm = (t) => String(t || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
 const jaccard = (a, b) => {
@@ -103,7 +104,7 @@ function sanitizeItems(raw, type, { marks = 0, vocab = null, existing = [] } = {
     }
     if (vocab) {
       const evidence = type === 'mcq' ? `${clean.answer} ${clean.explanation}` : clean.answer;
-      if (groundedShare(evidence, vocab) < GROUNDED) { drop('not_in_source'); continue; }
+      if (groundedShare(evidence, vocab) < GROUNDED[type]) { drop('not_in_source'); continue; }
     }
     seen.push(text);
     items.push(clean);
@@ -141,7 +142,7 @@ function buildPrompt(type, count, config, avoid = []) {
       + 'Do not repeat or rephrase the same question.'
       + (avoid.length ? `\nDo NOT repeat any of these existing questions:\n${avoid.map((q) => `- ${q}`).join('\n')}` : '')
       + (source ? '\n\nSOURCE MATERIAL (from the teacher\'s uploaded document). Base every question, option, answer and '
-        + 'explanation ONLY on this material; use its own terms. If it cannot support that many questions, return fewer '
+        + 'explanation ONLY on this material; use its own terms and wording (model answers and marking points should reuse the sentences of the material and key terms). If it cannot support that many questions, return fewer '
         + `rather than inventing facts.\n<<<\n${source}\n>>>` : '') },
   ];
 }
