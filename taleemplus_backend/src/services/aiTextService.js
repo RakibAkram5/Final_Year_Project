@@ -1,6 +1,6 @@
 /**
  * AI pipelines for study notes and answer grading, on the shared provider
- * layer (hfClient). Three pipelines:
+ * layer (aiClient). Three pipelines:
  *
  *   OCR        image / scanned page → transcription by the vision model
  *   Summarize  cleaned document text → title, short + detailed summary,
@@ -19,7 +19,7 @@
  *    embedding similarity, the confidence says how far they agree, and the
  *    client requires teacher approval (and manual marks on low confidence).
  */
-const hf = require('./hfClient');
+const hf = require('./aiClient');
 
 const MAX_TEXT = 60000;
 const STOP = new Set(('a an the and or but if of to in on at by for with from as is are was were be been being it its this that these those '
@@ -159,6 +159,7 @@ async function summarize(text, { language = 'auto', fileName = '' } = {}) {
   const sourceNorm = normalizeForMatch(source);
   const lang = language === 'ur' ? 'Urdu' : language === 'en' ? 'English' : 'the same language as the document';
 
+  const used = {};
   const parsed = await hf.chatJson([
     { role: 'system', content: 'You are a careful study assistant for school and college students in Pakistan. '
       + 'You summarise the given document using ONLY information stated in it. Never add outside knowledge, '
@@ -177,7 +178,7 @@ async function summarize(text, { language = 'auto', fileName = '' } = {}) {
       + '"questions":[{"question":"a likely exam question","answer":"its answer from the document"}]}\n'
       + 'Use an empty array when the document has no definitions or no dates. Give 3-6 questions. '
       + 'If the document is a schedule, calendar or timetable, list every dated entry in "dates".' },
-  ], validateSummary, { temperature: 0.1, maxTokens: 3500 });
+  ], validateSummary, { temperature: 0.1, maxTokens: 3500, meta: used });
 
   let dropped = 0;
   const grounded = (s, share = GROUNDED) => {
@@ -220,8 +221,8 @@ async function summarize(text, { language = 'auto', fileName = '' } = {}) {
     summary: shortSummary,
     revision_questions: questions,
     dropped,
-    provider: hf.provider(),
-    model: hf.chatModel(),
+    provider: used.provider || hf.provider(),
+    model: used.model || hf.chatModel(),
     source_chars: source.length,
     truncated,
   };
@@ -270,6 +271,7 @@ async function gradeAnswer({ question = '', answerKey = '', keywords = [], maxMa
   }
 
   const deadline = Date.now() + 26000;
+  const used = {};
   const validate = (o) => {
     const p = [];
     if (typeof o.awarded_marks !== 'number' || !Number.isFinite(o.awarded_marks) || o.awarded_marks < 0 || o.awarded_marks > max) {
@@ -292,7 +294,7 @@ async function gradeAnswer({ question = '', answerKey = '', keywords = [], maxMa
         + '"correct_concepts":["concepts from the expected answer the student expressed, in any wording"],'
         + '"missing_concepts":["expected concepts not present"],"incorrect_points":["wrong statements, if any"],'
         + '"reasoning":"one or two sentences on why these marks","feedback":"2-3 sentences of advice to the student"}' },
-    ], validate, { temperature: 0, maxTokens: 700, deadline }),
+    ], validate, { temperature: 0, maxTokens: 700, deadline, meta: used }),
     // The cross-check is optional: if it fails the grade stands with lower confidence.
     hf.hasHuggingFace() ? hf.similarity(answer, [key], { deadline }).then((v) => v[0]).catch(() => null) : Promise.resolve(null),
   ]);
@@ -319,6 +321,7 @@ async function gradeAnswer({ question = '', answerKey = '', keywords = [], maxMa
   }
   return {
     ...base,
+    model: used.model || base.model,
     suggested_marks: marks,
     verdict: evaluation.verdict,
     correct_concepts: strings(evaluation.correct_concepts, 10),

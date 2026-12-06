@@ -21,7 +21,7 @@ function loadEnvFile(file) {
 loadEnvFile(path.join(__dirname, '..', '..', '.env.local'));
 loadEnvFile(path.join(__dirname, '..', '.env.local'));
 
-const hf = require('../src/services/hfClient');
+const hf = require('../src/services/aiClient');
 const text = require('../src/services/aiTextService');
 const { generateItems } = require('../src/services/aiQuestionService');
 

@@ -1,5 +1,5 @@
 /**
- * AI exam-question generation on the shared provider layer (hfClient).
+ * AI exam-question generation on the shared provider layer (aiClient).
  *
  * The teacher's settings (class, subject, chapters, difficulty, how many MCQs /
  * short / long questions and their marks) and optionally the text of an
@@ -19,7 +19,7 @@
  * A shortfall triggers one top-up request; anything still missing is reported,
  * not invented.
  */
-const hf = require('./hfClient');
+const hf = require('./aiClient');
 const { contentWords, groundedShare } = require('./aiTextService');
 
 const isConfigured = () => hf.isConfigured();
@@ -139,7 +139,7 @@ function buildPrompt(type, count, config, avoid = []) {
 
 const validateItemsReply = (o) => (Array.isArray(o.items) ? [] : ['The JSON must have an "items" array.']);
 
-async function generateType(type, count, config, vocab, deadline, existing) {
+async function generateType(type, count, config, vocab, deadline, existing, used = new Set()) {
   const items = [];
   const dropped = {};
   const merge = (d) => { for (const [k, v] of Object.entries(d)) dropped[k] = (dropped[k] || 0) + v; };
@@ -147,8 +147,10 @@ async function generateType(type, count, config, vocab, deadline, existing) {
   for (let round = 0; round < 2 && items.length < count; round += 1) {
     if (round > 0 && deadline - Date.now() < 12000) break; // no time for a top-up
     const want = count - items.length;
+    const meta = {};
     const reply = await hf.chatJson(buildPrompt(type, round ? want : count, config, [...existing, ...items.map((i) => i.text)].slice(-40)),
-      validateItemsReply, { temperature: 0.4, maxTokens: Math.min(6000, 400 + want * (type === 'long' ? 450 : 220)), deadline });
+      validateItemsReply, { temperature: 0.4, maxTokens: Math.min(6000, 400 + want * (type === 'long' ? 450 : 220)), deadline, meta });
+    if (meta.model) used.add(`${meta.provider}:${meta.model}`);
     const result = sanitizeItems(reply.items, type, { marks, vocab, existing: [...existing, ...items.map((i) => i.text)] });
     merge(result.dropped);
     items.push(...result.items.slice(0, want));
@@ -167,8 +169,9 @@ async function generateItems(config) {
   const source = String(config.sourceText || '').trim().slice(0, MAX_SOURCE_CHARS);
   const vocab = source.length > 200 ? new Set(contentWords(source)) : null;
   const deadline = Date.now() + 52000;
+  const used = new Set();
   const settled = await Promise.allSettled(TYPES.map((type) => (counts[type]
-    ? generateType(type, counts[type], { ...config, sourceText: source }, vocab, deadline, [])
+    ? generateType(type, counts[type], { ...config, sourceText: source }, vocab, deadline, [], used)
     : Promise.resolve({ items: [], dropped: {} }))));
   const failures = settled.filter((s) => s.status === 'rejected');
   if (failures.length === TYPES.length || (failures.length && settled.every((s) => s.status === 'rejected' || !s.value.items.length))) {
@@ -195,7 +198,8 @@ async function generateItems(config) {
     }
     final.push(item);
   }
-  return { items: final, report: { requested: counts, produced, dropped, failed_types: failedTypes, grounded_in_source: Boolean(vocab) } };
+  return { items: final, report: { requested: counts, produced, dropped, failed_types: failedTypes, grounded_in_source: Boolean(vocab),
+    models: [...used] } };
 }
 
 module.exports = { isConfigured, provider, generateItems, sanitizeItems, buildPrompt, balanceScheme, MAX_SOURCE_CHARS };

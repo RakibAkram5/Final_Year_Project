@@ -16,7 +16,7 @@ describe('AI text pipelines', () => {
   const originalFetch = global.fetch;
   const originalEnv = { ...process.env };
   beforeEach(() => {
-    delete process.env.AI_API_KEY; delete process.env.AI_GATEWAY_API_KEY;
+    delete process.env.AI_API_KEY; delete process.env.AI_GATEWAY_API_KEY; delete process.env.GEMINI_API_KEY;
     process.env.HF_API_TOKEN = 'hf_test';
     process.env.HF_RETRIES = '1';
   });
@@ -27,7 +27,7 @@ describe('AI text pipelines', () => {
   });
 
   const load = () => require('../src/services/aiTextService');
-  const hf = () => require('../src/services/hfClient');
+  const hf = () => require('../src/services/aiClient');
 
   describe('provider layer', () => {
     it('maps a timeout to AI_TIMEOUT with a friendly message (AUD-1)', async () => {
@@ -61,10 +61,58 @@ describe('AI text pipelines', () => {
       expect(global.fetch).toHaveBeenCalledTimes(2);
     });
 
-    it('switches to the fallback model when the primary is unavailable', async () => {
-      global.fetch = jest.fn(async (url, o) => (JSON.parse(o.body).model.startsWith('Qwen') ? fail(400) : chatReply('from llama')));
-      expect(await hf().chat([{ role: 'user', content: 'x' }])).toBe('from llama');
-      expect(JSON.parse(global.fetch.mock.calls.at(-1)[1].body).model).toBe('meta-llama/Llama-3.1-8B-Instruct');
+    describe('Groq + Gemini routing', () => {
+      beforeEach(() => {
+        delete process.env.HF_API_TOKEN;
+        process.env.AI_API_KEY = 'gsk_test';
+        process.env.GEMINI_API_KEY = 'gem_test';
+        process.env.GEMINI_MODEL = 'gemini-test-flash';
+      });
+      const isGemini = (url) => url.startsWith('https://generativelanguage.googleapis.com/');
+
+      it('uses Groq first, with its own key, model and low reasoning effort', async () => {
+        global.fetch = jest.fn(async () => chatReply('hi'));
+        const meta = {};
+        expect(await hf().chat([{ role: 'user', content: 'x' }], { meta })).toBe('hi');
+        const [url, o] = global.fetch.mock.calls[0];
+        expect(url).toBe('https://api.groq.com/openai/v1/chat/completions');
+        expect(o.headers.Authorization).toBe('Bearer gsk_test');
+        expect(JSON.parse(o.body)).toMatchObject({ model: 'openai/gpt-oss-120b', reasoning_effort: 'low' });
+        expect(meta).toEqual({ provider: 'groq', model: 'openai/gpt-oss-120b' });
+        expect(hf().describe().providers).toEqual([{ name: 'groq', model: 'openai/gpt-oss-120b' }, { name: 'gemini', model: 'gemini-test-flash' }]);
+      });
+
+      it.each([[429, 'rate limit'], [413, 'too large'], [503, 'outage']])('falls back to Gemini on Groq %s (%s)', async (status) => {
+        global.fetch = jest.fn(async (url) => (isGemini(url) ? chatReply('from gemini') : fail(status)));
+        const meta = {};
+        expect(await hf().chat([{ role: 'user', content: 'x' }], { meta })).toBe('from gemini');
+        expect(meta.provider).toBe('gemini');
+        const [url, o] = global.fetch.mock.calls.at(-1);
+        expect(url).toBe('https://generativelanguage.googleapis.com/v1beta/openai/chat/completions');
+        expect(o.headers.Authorization).toBe('Bearer gem_test');
+        expect(JSON.parse(o.body).model).toBe('gemini-test-flash');
+      });
+
+      it('falls back to Gemini when Groq times out', async () => {
+        process.env.AI_TIMEOUT_MS = '30'; process.env.AI_RETRIES = '0';
+        global.fetch = jest.fn((url, { signal }) => (isGemini(url) ? Promise.resolve(chatReply('late but here'))
+          : new Promise((resolve, reject) => { signal.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError'))); })));
+        expect(await hf().chat([{ role: 'user', content: 'x' }])).toBe('late but here');
+      });
+
+      it('sends long documents straight to Gemini and rejects what no provider accepts', async () => {
+        global.fetch = jest.fn(async () => chatReply('long ok'));
+        await hf().chat([{ role: 'user', content: 'word '.repeat(9000) }]);
+        expect(isGemini(global.fetch.mock.calls[0][0])).toBe(true);
+        expect(global.fetch).toHaveBeenCalledTimes(1);
+        delete process.env.GEMINI_API_KEY;
+        await expect(hf().chat([{ role: 'user', content: 'word '.repeat(9000) }])).rejects.toMatchObject({ code: 'DOCUMENT_TOO_LARGE', status: 413 });
+      });
+
+      it('reports the last error when every provider fails', async () => {
+        global.fetch = jest.fn(async (url) => (isGemini(url) ? fail(429) : fail(503)));
+        await expect(hf().chat([{ role: 'user', content: 'x' }])).rejects.toMatchObject({ code: 'AI_RATE_LIMITED' });
+      });
     });
 
     it('does not retry or fall back on auth and quota errors', async () => {

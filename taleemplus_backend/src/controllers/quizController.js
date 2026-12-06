@@ -1,6 +1,6 @@
 const prisma = require('../config/db');
 const { z } = require('zod');
-const hf = require('../services/hfClient');
+const hf = require('../services/aiClient');
 const aiQuestionService = require('../services/aiQuestionService');
 const { canReadStudent } = require('../utils/studentAccess');
 const { forbidden, notFound, badRequest } = require('../utils/apiError');
@@ -343,7 +343,10 @@ const aiGenerate = async (req, res, next) => {
           : 'The AI returned no usable questions. Please try again.'
       });
     }
-    return sendSuccess(res, { items, report, provider: aiQuestionService.provider(), model: hf.chatModel() });
+    const [first] = report.models || [];
+    return sendSuccess(res, { items, report,
+      provider: first ? first.split(':')[0] : aiQuestionService.provider(),
+      model: first ? first.slice(first.indexOf(':') + 1) : hf.chatModel() });
   } catch (err) {
     if (err.status) {
       return res.status(err.status).json({ success: false, code: err.code || 'AI_ERROR', message: err.message });

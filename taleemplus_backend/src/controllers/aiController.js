@@ -1,5 +1,5 @@
 /**
- * /api/v2/ai — AI text tools on the shared provider layer (hfClient).
+ * /api/v2/ai — AI text tools on the shared provider layer (aiClient).
  *
  *   GET  /ai/status     which AI capabilities and models this server has (no secrets)
  *   POST /ai/ocr        text of one image / scanned page (vision model)
@@ -12,7 +12,7 @@
  * can say what happened instead of showing an invented result.
  */
 const { z } = require('zod');
-const hf = require('../services/hfClient');
+const hf = require('../services/aiClient');
 const aiQuestionService = require('../services/aiQuestionService');
 const aiText = require('../services/aiTextService');
 

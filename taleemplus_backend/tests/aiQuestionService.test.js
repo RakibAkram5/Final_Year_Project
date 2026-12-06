@@ -9,7 +9,7 @@ describe('aiQuestionService', () => {
   const originalFetch = global.fetch;
   const originalEnv = { ...process.env };
   beforeEach(() => {
-    delete process.env.AI_API_KEY; delete process.env.AI_GATEWAY_API_KEY; delete process.env.HF_API_TOKEN;
+    delete process.env.AI_API_KEY; delete process.env.AI_GATEWAY_API_KEY; delete process.env.HF_API_TOKEN; delete process.env.GEMINI_API_KEY;
   });
   afterEach(() => {
     global.fetch = originalFetch;
@@ -18,12 +18,13 @@ describe('aiQuestionService', () => {
   });
   const load = () => require('../src/services/aiQuestionService');
 
-  it('is disabled without a provider and enabled by HF_API_TOKEN or AI_API_KEY', () => {
+  it('is disabled without a provider and enabled by AI_API_KEY (Groq) or GEMINI_API_KEY', () => {
+    delete process.env.GEMINI_API_KEY;
     expect(load().isConfigured()).toBe(false);
-    process.env.HF_API_TOKEN = 'hf_test';
-    expect(load().provider()).toBe('huggingface');
-    process.env.AI_API_KEY = 'gw';
-    expect(load().provider()).toBe('gateway');
+    process.env.GEMINI_API_KEY = 'gem';
+    expect(load().provider()).toBe('gemini');
+    process.env.AI_API_KEY = 'gsk';
+    expect(load().provider()).toBe('groq');
   });
 
   describe('sanitizeItems', () => {
