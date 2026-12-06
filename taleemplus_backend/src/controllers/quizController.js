@@ -319,7 +319,9 @@ const aiGenerate = async (req, res, next) => {
       difficulty: req.body.difficulty || 'Medium',
       mcqCount: Number(req.body.mcqCount) || 10,
       shortCount: Number(req.body.shortCount) || 8,
-      longCount: Number(req.body.longCount) || 3
+      longCount: Number(req.body.longCount) || 3,
+      // Text extracted from an uploaded PDF/DOCX/image; questions are grounded in it.
+      sourceText: typeof req.body.sourceText === 'string' ? req.body.sourceText : ''
     });
     if (!items.length) {
       return res.status(502).json({
@@ -329,7 +331,7 @@ const aiGenerate = async (req, res, next) => {
           + 'offline generator.'
       });
     }
-    return sendSuccess(res, { items });
+    return sendSuccess(res, { items, provider: aiQuestionService.provider() });
   } catch (err) {
     if (err.status) {
       return res
