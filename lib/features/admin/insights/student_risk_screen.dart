@@ -760,6 +760,7 @@ class RecommendationFocusPanel extends StatelessWidget {
               children: [
                 Expanded(
                   child: Text(
+                      '${ch.number == null ? '' : 'No. ${ch.number} · '}'
                       '${ch.label.isEmpty ? 'Challan' : ch.label} · ${formatMoney(ch.amount)}'
                       '${ch.dueDate == null ? '' : ' · due ${_day.format(ch.dueDate!.toLocal())}'}',
                       style: value),
@@ -790,6 +791,8 @@ class RecommendationFocusPanel extends StatelessWidget {
             'Average ${formatPct(s.average)} over ${s.assessments} assessment${s.assessments == 1 ? '' : 's'}'
             ' · latest ${formatPct(s.latest)}',
             style: value),
+        if (f.teachers.isNotEmpty)
+          Text('Subject teacher: ${f.teachers.join(', ')}', style: label),
       ]));
     }
     if (f.forecast != null) {

@@ -1,105 +1,302 @@
+import 'dart:convert';
+import 'dart:typed_data';
+
 import 'api_client.dart';
 
-/// Result of the server-side (Hugging Face) summarizer. Every sentence has
-/// already been checked against the source text by the backend.
+List<String> _strings(dynamic v) => (v as List? ?? const [])
+    .map((e) => e.toString().trim())
+    .where((e) => e.isNotEmpty)
+    .toList();
+
+List<Map<String, String>> _pairs(dynamic v, String a, String b) => [
+      for (final e in (v as List? ?? const []))
+        if (e is Map && e[a] != null && e[b] != null)
+          {a: e[a].toString(), b: e[b].toString()}
+    ];
+
+/// A study summary. From the server's AI every item has been checked against
+/// the document (dates must be written in it); the offline fallback is an
+/// extractive TextRank summary and says so via [isAi].
 class StudySummary {
-  final String summary;
+  final String title;
+  final String summary; // short summary (2-3 sentences)
+  final List<String> detailedSummary;
   final List<String> keyPoints;
+  final List<String> examNotes;
+  final List<({String term, String definition})> definitions;
+  final List<({String date, String detail})> dates;
   final List<({String question, String answer})> revisionQuestions;
-  final int dropped; // model sentences rejected as not supported by the notes
-  final String method; // 'huggingface' | 'offline'
+  final int dropped; // AI items rejected as not supported by the document
+  final String method; // 'huggingface' | 'gateway' | 'offline'
+  final String? model;
+  final bool truncated;
+
   const StudySummary({
+    this.title = '',
     required this.summary,
+    this.detailedSummary = const [],
     required this.keyPoints,
+    this.examNotes = const [],
+    this.definitions = const [],
+    this.dates = const [],
     required this.revisionQuestions,
     this.dropped = 0,
     required this.method,
+    this.model,
+    this.truncated = false,
   });
+
+  bool get isAi => method != 'offline';
+
+  factory StudySummary.fromJson(Map res) => StudySummary(
+        title: (res['title'] ?? '').toString(),
+        summary: (res['short_summary'] ?? res['summary'] ?? '').toString(),
+        detailedSummary: _strings(res['detailed_summary']),
+        keyPoints: _strings(res['key_points']),
+        examNotes: _strings(res['exam_notes']),
+        definitions: [
+          for (final d in _pairs(res['definitions'], 'term', 'definition'))
+            (term: d['term']!, definition: d['definition']!)
+        ],
+        dates: [
+          for (final d in _pairs(res['dates'], 'date', 'detail'))
+            (date: d['date']!, detail: d['detail']!)
+        ],
+        revisionQuestions: [
+          for (final q in _pairs(res['questions'] ?? res['revision_questions'],
+              'question', 'answer'))
+            (question: q['question']!, answer: q['answer']!)
+        ],
+        dropped: (res['dropped'] as num?)?.toInt() ?? 0,
+        method: (res['provider'] ?? 'huggingface').toString(),
+        model: res['model']?.toString(),
+        truncated: res['truncated'] == true,
+      );
 }
 
 /// A grading *suggestion* for one answer. Never published without teacher
-/// approval.
+/// approval; when [manualRequired] the teacher must enter the marks.
 class GradeSuggestion {
   final double suggestedMarks;
   final double maxMarks;
+  final String? verdict; // correct | partially_correct | incorrect | irrelevant
+  final List<String> correctConcepts;
+  final List<String> missingConcepts;
+  final List<String> incorrectPoints;
+  final String reasoning;
   final double? similarity;
   final List<String> matchedKeywords;
   final List<String> missingKeywords;
   final String confidence; // high | medium | low
   final bool needsReview;
+  final bool manualRequired;
   final List<String> reviewReasons;
   final String feedback;
   final String method; // 'semantic' | 'offline-keyword'
+  final String? model;
+
   const GradeSuggestion({
     required this.suggestedMarks,
     required this.maxMarks,
+    this.verdict,
+    this.correctConcepts = const [],
+    this.missingConcepts = const [],
+    this.incorrectPoints = const [],
+    this.reasoning = '',
     this.similarity,
     this.matchedKeywords = const [],
     this.missingKeywords = const [],
     required this.confidence,
     required this.needsReview,
+    this.manualRequired = false,
     this.reviewReasons = const [],
     required this.feedback,
     required this.method,
+    this.model,
   });
 
+  bool get isSemantic => method == 'semantic';
+
+  factory GradeSuggestion.fromJson(Map res, double maxMarks) => GradeSuggestion(
+        suggestedMarks: (res['suggested_marks'] as num?)?.toDouble() ?? 0,
+        maxMarks: (res['max_marks'] as num?)?.toDouble() ?? maxMarks,
+        verdict: res['verdict']?.toString(),
+        correctConcepts: _strings(res['correct_concepts']),
+        missingConcepts: _strings(res['missing_concepts']),
+        incorrectPoints: _strings(res['incorrect_points']),
+        reasoning: (res['reasoning'] ?? '').toString(),
+        similarity: (res['similarity'] as num?)?.toDouble(),
+        matchedKeywords: _strings(res['matched_keywords']),
+        missingKeywords: _strings(res['missing_keywords']),
+        confidence: (res['confidence'] ?? 'low').toString(),
+        needsReview: res['needs_review'] != false,
+        manualRequired: res['manual_required'] == true,
+        reviewReasons: _strings(res['review_reasons']),
+        feedback: (res['feedback'] ?? '').toString(),
+        method: 'semantic',
+        model: res['model']?.toString(),
+      );
+
+  /// The teacher's own marks: their decision, so no review is pending.
   GradeSuggestion withMarks(double marks) => GradeSuggestion(
       suggestedMarks: marks,
       maxMarks: maxMarks,
+      verdict: verdict,
+      correctConcepts: correctConcepts,
+      missingConcepts: missingConcepts,
+      incorrectPoints: incorrectPoints,
+      reasoning: reasoning,
       similarity: similarity,
       matchedKeywords: matchedKeywords,
       missingKeywords: missingKeywords,
       confidence: confidence,
-      needsReview: needsReview,
+      needsReview: false,
+      manualRequired: false,
       reviewReasons: reviewReasons,
       feedback: feedback,
-      method: method);
+      method: method,
+      model: model);
 }
 
-/// Client for `/api/v2/ai/*`. Methods return `null` when the server has no
-/// AI configured (HTTP 501) or the AI call fails, so callers use their
-/// offline algorithm and label the result as offline. Nothing is invented on
-/// the client.
+/// Text of one image read by the server's vision model.
+class AiOcrResult {
+  final String text;
+  final bool readable;
+  final String? model;
+  const AiOcrResult(this.text, this.readable, this.model);
+}
+
+/// Which AI capabilities the server has (no secrets).
+class AiCapabilities {
+  final bool summarize, grade, ocr, generate, semanticSimilarity;
+  final String? chatModel, visionModel;
+  const AiCapabilities({
+    this.summarize = false,
+    this.grade = false,
+    this.ocr = false,
+    this.generate = false,
+    this.semanticSimilarity = false,
+    this.chatModel,
+    this.visionModel,
+  });
+  static const none = AiCapabilities();
+}
+
+/// Client for `/api/v2/ai/*`. Methods return `null` on failure and set
+/// [lastErrorCode] / [lastFallbackReason] so the screen can say exactly what
+/// happened: `AI_NOT_CONFIGURED` (offline tools may be used, labelled as
+/// such), `UNREADABLE` (nothing should be generated) or a provider error
+/// (show it and offer a retry). Nothing is invented on the client.
 class AiTextService {
   final ApiClient _api;
   AiTextService({ApiClient? api}) : _api = api ?? ApiClient();
 
-  /// Why the last call fell back to offline (null when it did not).
+  /// Why the last call failed (null when it succeeded).
   String? lastFallbackReason;
 
-  Future<StudySummary?> summarize(String text,
-      {String language = 'auto'}) async {
+  /// The server's error code for the last failure, e.g. `AI_NOT_CONFIGURED`,
+  /// `UNREADABLE`, `AI_RATE_LIMITED`, `AI_QUOTA`, `AI_TIMEOUT`, `NETWORK`.
+  String? lastErrorCode;
+
+  bool get lastFailureWasNotConfigured => lastErrorCode == 'AI_NOT_CONFIGURED';
+
+  static AiCapabilities? _cachedStatus;
+  static DateTime? _cachedAt;
+
+  /// Clears the cached capabilities (tests, or after sign-in changes).
+  static void resetStatusCache() {
+    _cachedStatus = null;
+    _cachedAt = null;
+  }
+
+  /// The server's AI capabilities (cached for 5 minutes; none on error).
+  Future<AiCapabilities> status() async {
+    final at = _cachedAt;
+    if (_cachedStatus != null &&
+        at != null &&
+        DateTime.now().difference(at) < const Duration(minutes: 5)) {
+      return _cachedStatus!;
+    }
+    try {
+      final res =
+          await _api.get('/ai/status', timeout: const Duration(seconds: 15));
+      if (res is! Map) return AiCapabilities.none;
+      _cachedStatus = AiCapabilities(
+        summarize: res['summarize'] == true,
+        grade: res['grade'] == true,
+        ocr: res['ocr'] == true,
+        generate: res['generate'] == true,
+        semanticSimilarity: res['semantic_similarity'] == true,
+        chatModel: res['chat_model']?.toString(),
+        visionModel: res['vision_model']?.toString(),
+      );
+      _cachedAt = DateTime.now();
+      return _cachedStatus!;
+    } catch (_) {
+      return AiCapabilities.none;
+    }
+  }
+
+  void _fail(Object e, String notConfigured) {
+    if (e is ApiException) {
+      lastErrorCode = e.statusCode == 501
+          ? 'AI_NOT_CONFIGURED'
+          : (e.code ?? (e.statusCode == null ? 'NETWORK' : 'AI_ERROR'));
+      lastFallbackReason = switch (lastErrorCode) {
+        'AI_NOT_CONFIGURED' => notConfigured,
+        'UNREADABLE' => e.message,
+        'AI_RATE_LIMITED' =>
+          'The AI service is busy right now. Please try again in a minute.',
+        'AI_QUOTA' =>
+          'The AI service has reached its usage limit. Please try again later.',
+        'AI_TIMEOUT' => 'The AI service took too long to respond. Try again.',
+        _ => 'The AI service failed: ${e.message}',
+      };
+    } else {
+      lastErrorCode = 'NETWORK';
+      lastFallbackReason =
+          'Could not reach the AI service. Check the connection and try again.';
+    }
+  }
+
+  void _ok() {
     lastFallbackReason = null;
+    lastErrorCode = null;
+  }
+
+  /// Text of an image (JPEG/PNG bytes) via the server's vision model.
+  Future<AiOcrResult?> ocrImage(Uint8List bytes,
+      {String mime = 'image/jpeg'}) async {
     try {
       final res = await _api.post(
-          '/ai/summarize', {'text': text, 'language': language},
-          timeout: const Duration(seconds: 45));
-      if (res is! Map) return null;
-      final questions = <({String question, String answer})>[];
-      for (final q in (res['revision_questions'] as List? ?? const [])) {
-        if (q is Map && q['question'] != null && q['answer'] != null) {
-          questions.add((
-            question: q['question'].toString(),
-            answer: q['answer'].toString()
-          ));
-        }
-      }
-      return StudySummary(
-        summary: (res['summary'] ?? '').toString(),
-        keyPoints: (res['key_points'] as List? ?? const [])
-            .map((e) => e.toString())
-            .toList(),
-        revisionQuestions: questions,
-        dropped: (res['dropped'] as num?)?.toInt() ?? 0,
-        method: 'huggingface',
-      );
-    } on ApiException catch (e) {
-      lastFallbackReason = e.statusCode == 501
-          ? 'AI summarization is not enabled on the server.'
-          : 'The AI service is unavailable (${e.message}).';
-      return null;
+          '/ai/ocr', {'image': 'data:$mime;base64,${base64Encode(bytes)}'},
+          timeout: const Duration(seconds: 65));
+      if (res is! Map) throw ApiException('Unexpected OCR response.');
+      _ok();
+      return AiOcrResult((res['text'] ?? '').toString(),
+          res['readable'] == true, res['model']?.toString());
     } catch (e) {
-      lastFallbackReason = 'The AI service is unavailable.';
+      _fail(e, 'AI text recognition is not enabled on the server.');
+      return null;
+    }
+  }
+
+  Future<StudySummary?> summarize(String text,
+      {String language = 'auto', String? fileName}) async {
+    try {
+      final res = await _api.post(
+          '/ai/summarize',
+          {
+            'text': text,
+            'language': language,
+            if (fileName != null) 'fileName': fileName,
+          },
+          timeout: const Duration(seconds: 65));
+      if (res is! Map) throw ApiException('Unexpected summary response.');
+      _ok();
+      return StudySummary.fromJson(res);
+    } catch (e) {
+      _fail(e, 'AI summarization is not enabled on the server.');
       return null;
     }
   }
@@ -111,7 +308,6 @@ class AiTextService {
     required double maxMarks,
     required String studentAnswer,
   }) async {
-    lastFallbackReason = null;
     try {
       final res = await _api.post(
           '/ai/grade',
@@ -123,28 +319,11 @@ class AiTextService {
             'studentAnswer': studentAnswer,
           },
           timeout: const Duration(seconds: 45));
-      if (res is! Map) return null;
-      List<String> strings(dynamic v) =>
-          (v as List? ?? const []).map((e) => e.toString()).toList();
-      return GradeSuggestion(
-        suggestedMarks: (res['suggested_marks'] as num?)?.toDouble() ?? 0,
-        maxMarks: (res['max_marks'] as num?)?.toDouble() ?? maxMarks,
-        similarity: (res['similarity'] as num?)?.toDouble(),
-        matchedKeywords: strings(res['matched_keywords']),
-        missingKeywords: strings(res['missing_keywords']),
-        confidence: (res['confidence'] ?? 'low').toString(),
-        needsReview: res['needs_review'] != false,
-        reviewReasons: strings(res['review_reasons']),
-        feedback: (res['feedback'] ?? '').toString(),
-        method: 'semantic',
-      );
-    } on ApiException catch (e) {
-      lastFallbackReason = e.statusCode == 501
-          ? 'Semantic AI grading is not enabled on the server.'
-          : 'The AI service is unavailable (${e.message}).';
-      return null;
-    } catch (_) {
-      lastFallbackReason = 'The AI service is unavailable.';
+      if (res is! Map) throw ApiException('Unexpected grading response.');
+      _ok();
+      return GradeSuggestion.fromJson(res, maxMarks);
+    } catch (e) {
+      _fail(e, 'Semantic AI grading is not enabled on the server.');
       return null;
     }
   }

@@ -22,17 +22,49 @@ class TextRankSummarizer {
     'یہ', 'وہ', 'ایک', 'ہے', 'ہیں', 'کا', 'کی', 'کے', 'سے', 'کو', 'اور',
   };
 
-  static List<String> _splitSentences(String text) {
-    // Join OCR hyphenation, treat visual line breaks as spaces, and collapse
-    // repeated whitespace before sentence segmentation.
-    final normalized = text
-        .replaceAllMapped(RegExp(r'([A-Za-z])-\s*\n\s*([A-Za-z])'),
+  static final _sentenceEnd = RegExp(r'[.?!:;\u06d4\u061f]$');
+  static final _lowerStart = RegExp(r'^[a-z(]');
+
+  /// Joins only lines that are a wrapped paragraph (a long line that does not
+  /// end a sentence, followed by a lower-case continuation). Every other line
+  /// break \u2014 headings, list items, table rows, calendar entries \u2014 stays a
+  /// boundary, so unrelated lines are never glued into one "sentence".
+  static List<String> _segments(String text) {
+    final lines = text
+        .replaceAllMapped(RegExp(r'([A-Za-z])-\n\s*([a-z])'),
             (match) => '${match[1]}${match[2]}')
-        .replaceAll(RegExp(r'\s+'), ' ')
-        .trim();
+        .split('\n')
+        .map((l) => l.replaceAll(RegExp(r'\s+'), ' ').trim())
+        .toList();
+    final segments = <String>[];
+    final current = StringBuffer();
+    for (var i = 0; i < lines.length; i++) {
+      final line = lines[i];
+      if (line.isEmpty) {
+        if (current.isNotEmpty) segments.add(current.toString());
+        current.clear();
+        continue;
+      }
+      if (current.isNotEmpty) current.write(' ');
+      current.write(line);
+      final next = i + 1 < lines.length ? lines[i + 1] : '';
+      final wrapped = line.length >= 45 &&
+          !_sentenceEnd.hasMatch(line) &&
+          next.isNotEmpty &&
+          _lowerStart.hasMatch(next);
+      if (!wrapped) {
+        segments.add(current.toString());
+        current.clear();
+      }
+    }
+    if (current.isNotEmpty) segments.add(current.toString());
+    return segments;
+  }
+
+  static List<String> _splitSentences(String text) {
     final seen = <String>{};
-    return normalized
-        .split(RegExp(r'(?<=[.?!\u06d4\u061f])\s+'))
+    return _segments(text)
+        .expand((s) => s.split(RegExp(r'(?<=[.?!\u06d4\u061f])\s+')))
         .map((s) => s.trim())
         .where((s) {
       if (s.length < 15 || _wordSet(s).length < 3) return false;

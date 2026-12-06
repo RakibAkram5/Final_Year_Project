@@ -145,6 +145,7 @@ class ExamPaperGenerator {
     required String createdByUid,
     required String createdByName,
     List<BankItem> remoteItems = const [],
+    bool aiOnly = false,
   }) {
     final warnings = <String>[];
 
@@ -173,15 +174,18 @@ class ExamPaperGenerator {
       }
     }
 
+    // An AI paper is built from the AI's validated items only: topping it up
+    // with extracted sentences or bank questions would mix in questions that
+    // are not based on the uploaded material.
     // --- 1. Source material (if provided) ---
     final source = config.sourceText?.trim() ?? '';
-    final usingSource = source.length > 40;
+    final usingSource = source.length > 40 && !aiOnly;
     if (usingSource) {
       _fromSource(source, config, take, mcqPool, shortPool, longPool);
     }
 
     // --- 2. Curriculum bank top-up ---
-    final bank = CurriculumBank.forSubject(config.subject);
+    final bank = aiOnly ? null : CurriculumBank.forSubject(config.subject);
     if (bank != null) {
       final filtered = _filterBank(bank, config);
       for (final item in filtered) {

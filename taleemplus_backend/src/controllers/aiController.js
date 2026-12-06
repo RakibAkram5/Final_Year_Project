@@ -1,50 +1,73 @@
 /**
- * /api/v2/ai — optional Hugging Face text tools.
+ * /api/v2/ai — AI text tools on the shared provider layer (hfClient).
  *
- *   GET  /ai/status     which AI capabilities this server has (no secrets)
- *   POST /ai/summarize  grounded summary, key points, revision questions
+ *   GET  /ai/status     which AI capabilities and models this server has (no secrets)
+ *   POST /ai/ocr        text of one image / scanned page (vision model)
+ *   POST /ai/summarize  structured, grounded study summary
  *   POST /ai/grade      semantic grading suggestion (teacher/admin)
  *
- * 501 AI_NOT_CONFIGURED when HF_API_TOKEN is absent: the client then uses its
- * offline algorithms and labels the result as offline.
+ * 501 AI_NOT_CONFIGURED when no token is set: the client then uses its offline
+ * algorithms and labels the result as offline. Other failures keep their code
+ * (UNREADABLE, AI_RATE_LIMITED, AI_QUOTA, AI_TIMEOUT, AI_INVALID, …) so the app
+ * can say what happened instead of showing an invented result.
  */
 const { z } = require('zod');
 const hf = require('../services/hfClient');
 const aiQuestionService = require('../services/aiQuestionService');
 const aiText = require('../services/aiTextService');
 
-const notConfigured = (res) => res.status(501).json({
-  success: false, code: 'AI_NOT_CONFIGURED', message: 'AI processing is not enabled on this server.',
+const notConfigured = (res, what = 'AI processing') => res.status(501).json({
+  success: false, code: 'AI_NOT_CONFIGURED', message: `${what} is not enabled on this server.`,
 });
-const upstream = (res, err) => res.status(err.status === 503 ? 503 : 502).json({
-  success: false, code: 'AI_ERROR', message: err.message || 'The AI service failed.',
-});
+
+/** Sends an AI error with its code; anything without a status is a real server error. */
+const sendAiError = (res, next, err) => {
+  if (!err.status) return next(err);
+  if (err.status === 501) return notConfigured(res);
+  return res.status(err.status).json({ success: false, code: err.code || 'AI_ERROR', message: err.message || 'The AI service failed.' });
+};
 
 const status = (req, res) => res.json({ success: true, data: {
   summarize: hf.isConfigured(),
   grade: hf.isConfigured(),
+  semantic_similarity: hf.hasHuggingFace(),
+  ocr: hf.hasHuggingFace(),
   generate: aiQuestionService.isConfigured(),
-  provider: hf.isConfigured() ? 'huggingface' : (aiQuestionService.provider() || null),
+  ...hf.describe(),
 } });
 
+// ~1.1 MB of base64 ≈ an 800 kB JPEG: a 200-dpi A4 page or a phone photo after the app's re-encode.
+const ocrBody = z.object({
+  image: z.string().regex(/^data:image\/(png|jpe?g|webp);base64,[A-Za-z0-9+/=]+$/, 'Send the image as a PNG, JPEG or WebP data URL.')
+    .max(1_400_000, 'The image is too large; send at most about 1 MB.'),
+});
+
+const ocr = async (req, res, next) => {
+  try {
+    if (!hf.hasHuggingFace()) return notConfigured(res, 'AI text recognition');
+    const body = ocrBody.safeParse(req.body || {});
+    if (!body.success) return res.status(400).json({ success: false, message: body.error.issues[0].message });
+    return res.json({ success: true, data: await aiText.ocrImage(body.data.image) });
+  } catch (err) {
+    return sendAiError(res, next, err);
+  }
+};
+
 const summarizeBody = z.object({
-  text: z.string().trim().min(40, 'Provide at least a few sentences of text.').max(20000),
+  text: z.string().trim().min(40, 'Provide at least a few sentences of text.').max(120000),
   language: z.enum(['auto', 'en', 'ur']).default('auto'),
+  fileName: z.string().trim().max(200).optional(),
 });
 
 const summarize = async (req, res, next) => {
   try {
-    if (!hf.isConfigured()) return notConfigured(res);
+    if (!hf.isConfigured()) return notConfigured(res, 'AI summarization');
     const body = summarizeBody.safeParse(req.body || {});
     if (!body.success) return res.status(400).json({ success: false, message: body.error.issues[0].message });
-    const result = await aiText.summarize(body.data.text, { language: body.data.language });
-    if (!result.summary && !result.key_points.length) {
-      return res.status(502).json({ success: false, code: 'AI_EMPTY', message: 'The AI produced no grounded summary.' });
-    }
+    const result = await aiText.summarize(body.data.text, { language: body.data.language, fileName: body.data.fileName });
     return res.json({ success: true, data: result });
   } catch (err) {
-    if (err.status) return upstream(res, err);
-    return next(err);
+    return sendAiError(res, next, err);
   }
 };
 
@@ -58,14 +81,13 @@ const gradeBody = z.object({
 
 const grade = async (req, res, next) => {
   try {
-    if (!hf.isConfigured()) return notConfigured(res);
+    if (!hf.isConfigured()) return notConfigured(res, 'Semantic AI grading');
     const body = gradeBody.safeParse(req.body || {});
     if (!body.success) return res.status(400).json({ success: false, message: body.error.issues[0].message });
     return res.json({ success: true, data: await aiText.gradeAnswer(body.data) });
   } catch (err) {
-    if (err.status) return upstream(res, err);
-    return next(err);
+    return sendAiError(res, next, err);
   }
 };
 
-module.exports = { status, summarize, grade };
+module.exports = { status, ocr, summarize, grade, sendAiError };

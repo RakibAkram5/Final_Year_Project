@@ -1,20 +1,27 @@
 /**
- * Hugging Face-backed text tools: grounded summarization and semantic grading.
+ * AI pipelines for study notes and answer grading, on the shared provider
+ * layer (hfClient). Three pipelines:
  *
- * Both are optional (see hfClient.isConfigured()); the Flutter client falls
- * back to its offline TextRank / TF-IDF algorithms when they are unavailable.
+ *   OCR        image / scanned page → transcription by the vision model
+ *   Summarize  cleaned document text → title, short + detailed summary,
+ *              key points, exam notes, definitions, dates, questions
+ *   Grade      question + expected answer + student answer → rubric-based
+ *              marks, concepts found/missing, feedback and a confidence level
  *
  * Honesty rules enforced here, not left to the model:
- *  - summaries, key points and revision answers must be supported by the
- *    source text: every generated sentence is checked for vocabulary overlap
- *    with the source and dropped when it is not grounded;
- *  - a grade is only a *suggestion*: it carries the similarity it came from,
- *    a confidence level and a needs-review flag, and the client requires the
- *    teacher to approve it before anything is published.
+ *  - unreadable or near-empty input is rejected before any model call, so
+ *    nothing is generated from a page the OCR could not read;
+ *  - every summary sentence, key point, note, definition and answer must be
+ *    supported by the document's own words (vocabulary overlap) and every
+ *    date must occur verbatim in the document — unsupported items are dropped
+ *    and counted;
+ *  - a grade is only a *suggestion*: the model's marks are cross-checked with
+ *    embedding similarity, the confidence says how far they agree, and the
+ *    client requires teacher approval (and manual marks on low confidence).
  */
 const hf = require('./hfClient');
 
-const MAX_TEXT = 15000;
+const MAX_TEXT = 60000;
 const STOP = new Set(('a an the and or but if of to in on at by for with from as is are was were be been being it its this that these those '
   + 'he she they them his her their we you your i me my our not no do does did can could will would shall should may might must '
   + 'has have had than then so such into about over under also which who whom what when where why how all any each more most other '
@@ -39,97 +46,292 @@ function splitSentences(text) {
   return String(text || '').split(/(?<=[.!?۔؟])\s+|\n+/u).map((s) => s.trim()).filter(Boolean);
 }
 
+// ---------------------------------------------------------------------------
+// Text cleaning and readability
+// ---------------------------------------------------------------------------
+
 /**
- * Summary, key points and revision questions grounded in `text`.
- * @returns {{summary, key_points, revision_questions, dropped, provider, model}}
+ * Repairs common OCR damage without changing meaning: unifies quotes and
+ * dashes, re-joins words hyphenated across line breaks, drops lines that are
+ * mostly symbols (scan noise), collapses repeated blank lines and repeated
+ * lines (page headers). Line structure is kept, so table rows and list items
+ * are never merged into one sentence.
  */
-async function summarize(text, { language = 'auto' } = {}) {
-  const source = String(text || '').trim().slice(0, MAX_TEXT);
-  const vocab = new Set(contentWords(source));
-  const content = await hf.chat([
-    { role: 'system', content: 'You summarise study notes for students. Use ONLY facts stated in the notes. '
-      + 'Never add outside knowledge, examples or numbers that are not in the notes. Reply with strict JSON only.' },
-    { role: 'user', content: `Notes (${language === 'ur' ? 'Urdu' : language === 'en' ? 'English' : 'detect the language'}):\n<<<\n${source}\n>>>\n\n`
-      + 'Return {"summary":"3-5 sentences","key_points":["..."],"revision_questions":[{"question":"...","answer":"..."}]} '
-      + 'with 4-8 key points and 3-6 revision questions whose answers are stated in the notes. '
-      + 'Write in the same language as the notes.' },
-  ], { temperature: 0.1, maxTokens: 1500, json: true });
-  const parsed = hf.parseJsonObject(content) || {};
-  let dropped = 0;
-  const keep = (s) => {
-    const ok = typeof s === 'string' && s.trim() && groundedShare(s, vocab) >= GROUNDED;
-    if (!ok && typeof s === 'string' && s.trim()) dropped += 1;
-    return ok;
-  };
-  const summary = splitSentences(parsed.summary).filter(keep).join(' ');
-  const keyPoints = (Array.isArray(parsed.key_points) ? parsed.key_points : []).map(String).filter(keep).slice(0, 8);
-  const questions = (Array.isArray(parsed.revision_questions) ? parsed.revision_questions : [])
-    .filter((q) => q && typeof q.question === 'string' && typeof q.answer === 'string')
-    .filter((q) => keep(q.answer))
-    .map((q) => ({ question: q.question.trim(), answer: q.answer.trim() }))
-    .slice(0, 6);
-  return { summary, key_points: keyPoints, revision_questions: questions, dropped, provider: 'huggingface', model: hf.chatModel() };
+function cleanText(raw) {
+  let text = String(raw || '').normalize('NFKC')
+    .replace(/[‘’‚′]/g, "'")
+    .replace(/[“”„″]/g, '"')
+    .replace(/[–—−]/g, '-')
+    .replace(/ /g, ' ')
+    .replace(/\r\n?/g, '\n')
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, '');
+  // "exami-\nnation" → "examination" (only lower-case continuations: keeps "Pre-\nIndependence" lists intact).
+  text = text.replace(/(\p{L})-\n(\p{Ll})/gu, '$1$2');
+  const seen = new Map();
+  const lines = [];
+  for (const rawLine of text.split('\n')) {
+    const line = rawLine.replace(/[ \t]+/g, ' ').trim();
+    if (!line) { if (lines.length && lines[lines.length - 1] !== '') lines.push(''); continue; }
+    const letters = (line.match(/[\p{L}\p{N}]/gu) || []).length;
+    if (letters === 0 || (line.length >= 4 && letters / line.length < 0.4)) continue; // "|| ~~ ._ ,"
+    const key = line.toLowerCase();
+    seen.set(key, (seen.get(key) || 0) + 1);
+    if (seen.get(key) > 2 && line.length < 80) continue; // running header/footer
+    lines.push(line);
+  }
+  return lines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
 }
 
-// Heuristic mapping from embedding similarity to marks. These thresholds are
-// not learned from labelled grades (none exist yet), which is why every grade
-// is a suggestion and mid-range similarities are flagged for manual review.
-const SIM_FLOOR = 0.25;
-const SIM_FULL = 0.8;
-const REVIEW_LOW = 0.4;
-const REVIEW_HIGH = 0.7;
+/**
+ * Whether there is enough real text to work from. Gibberish from a blurred
+ * photo has few dictionary-like words; we require a minimum of content words
+ * and a reasonable share of letters.
+ */
+function readability(text) {
+  const t = String(text || '');
+  const words = contentWords(t);
+  const letters = (t.match(/\p{L}/gu) || []).length;
+  const visible = t.replace(/\s/g, '').length || 1;
+  const wordish = words.filter((w) => /^\p{L}[\p{L}'-]*$/u.test(w) && w.length <= 20).length;
+  const readable = words.length >= 12 && letters / visible >= 0.55 && wordish / (words.length || 1) >= 0.6;
+  return { readable, words: words.length, letterShare: Math.round((letters / visible) * 100) / 100 };
+}
 
-const roundHalf = (v) => Math.round(v * 2) / 2;
+const unreadableError = () => hf.aiError(
+  'This document has too little readable text to summarize. Upload a clearer scan or a text-based PDF.', 422, 'UNREADABLE');
+
+// ---------------------------------------------------------------------------
+// OCR (vision model)
+// ---------------------------------------------------------------------------
+
+const NO_TEXT = 'NO_READABLE_TEXT';
+const OCR_PROMPT = 'Transcribe ALL text in this image exactly as written, in reading order. '
+  + 'Keep the original language, spelling, numbers, dates, symbols and line breaks. '
+  + 'Write each table row on its own line with cells separated by " | ". '
+  + 'Do not summarise, translate, correct, explain or add anything. '
+  + `If the image contains no legible text, reply with exactly ${NO_TEXT}.`;
 
 /**
- * Semantic evaluation of one answer against the teacher's answer key.
- * @returns {{suggested_marks, max_marks, similarity, keyword_coverage, matched_keywords,
- *            missing_keywords, confidence, needs_review, review_reasons, feedback, method}}
+ * Text of one image (a photo or one rendered PDF page).
+ * @returns {{text, readable, model}}
+ */
+async function ocrImage(dataUrl) {
+  const raw = await hf.vision(dataUrl, OCR_PROMPT, { maxTokens: 3500 });
+  const fenced = raw.match(/^```[a-z]*\n([\s\S]*?)\n```$/i);
+  const text = cleanText(fenced ? fenced[1] : raw);
+  if (!text || text.includes(NO_TEXT)) return { text: '', readable: false, model: hf.visionModel() };
+  return { text, readable: contentWords(text).length >= 3, model: hf.visionModel() };
+}
+
+// ---------------------------------------------------------------------------
+// Summarization
+// ---------------------------------------------------------------------------
+
+const strings = (v, max) => (Array.isArray(v) ? v : []).filter((x) => typeof x === 'string' && x.trim()).map((x) => x.trim()).slice(0, max);
+const pairs = (v, a, b, max) => (Array.isArray(v) ? v : [])
+  .filter((x) => x && typeof x[a] === 'string' && typeof x[b] === 'string' && x[a].trim() && x[b].trim())
+  .map((x) => ({ [a]: x[a].trim(), [b]: x[b].trim() })).slice(0, max);
+
+function validateSummary(o) {
+  const problems = [];
+  if (typeof o.short_summary !== 'string' || !o.short_summary.trim()) problems.push('"short_summary" must be a non-empty string.');
+  if (!Array.isArray(o.detailed_summary) && typeof o.detailed_summary !== 'string') problems.push('"detailed_summary" must be an array of paragraphs.');
+  if (!Array.isArray(o.key_points)) problems.push('"key_points" must be an array of strings.');
+  for (const k of ['exam_notes', 'definitions', 'dates', 'questions']) {
+    if (o[k] !== undefined && !Array.isArray(o[k])) problems.push(`"${k}" must be an array.`);
+  }
+  return problems;
+}
+
+const normalizeForMatch = (s) => String(s || '').toLowerCase().replace(/[\s,.-]+/g, ' ').trim();
+
+/**
+ * Structured, grounded study summary of `text`.
+ * @returns {{title, short_summary, detailed_summary, key_points, exam_notes, definitions,
+ *            dates, questions, summary, revision_questions, dropped, provider, model, source_chars, truncated}}
+ */
+async function summarize(text, { language = 'auto', fileName = '' } = {}) {
+  const cleaned = cleanText(text);
+  if (!readability(cleaned).readable) throw unreadableError();
+  const truncated = cleaned.length > MAX_TEXT;
+  const source = cleaned.slice(0, MAX_TEXT);
+  const vocab = new Set(contentWords(source));
+  const sourceNorm = normalizeForMatch(source);
+  const lang = language === 'ur' ? 'Urdu' : language === 'en' ? 'English' : 'the same language as the document';
+
+  const parsed = await hf.chatJson([
+    { role: 'system', content: 'You are a careful study assistant for school and college students in Pakistan. '
+      + 'You summarise the given document using ONLY information stated in it. Never add outside knowledge, '
+      + 'examples, numbers or dates that are not in the document. The text may come from OCR: silently fix obvious '
+      + 'OCR spelling errors, but never guess missing words, and skip fragments you cannot understand. '
+      + 'Reply with one strict JSON object only.' },
+    { role: 'user', content: `Document${fileName ? ` "${fileName}"` : ''}:\n<<<\n${source}\n>>>\n\n`
+      + `Write in ${lang}. Return exactly this JSON shape:\n`
+      + '{"title":"a short descriptive title of the document",'
+      + '"short_summary":"2-3 sentences",'
+      + '"detailed_summary":["2-5 paragraphs covering every main section"],'
+      + '"key_points":["5-10 important points"],'
+      + '"exam_notes":["4-8 concise facts worth memorising for an exam"],'
+      + '"definitions":[{"term":"...","definition":"..."}],'
+      + '"dates":[{"date":"exactly as written in the document","detail":"what happens on that date"}],'
+      + '"questions":[{"question":"a likely exam question","answer":"its answer from the document"}]}\n'
+      + 'Use an empty array when the document has no definitions or no dates. Give 3-6 questions. '
+      + 'If the document is a schedule, calendar or timetable, list every dated entry in "dates".' },
+  ], validateSummary, { temperature: 0.1, maxTokens: 3500 });
+
+  let dropped = 0;
+  const grounded = (s, share = GROUNDED) => {
+    const ok = groundedShare(s, vocab) >= share;
+    if (!ok) dropped += 1;
+    return ok;
+  };
+  const paragraphs = (Array.isArray(parsed.detailed_summary) ? parsed.detailed_summary : [parsed.detailed_summary])
+    .filter((p) => typeof p === 'string')
+    .map((p) => splitSentences(p).filter((s) => grounded(s)).join(' '))
+    .filter(Boolean).slice(0, 6);
+  const shortSummary = splitSentences(parsed.short_summary).filter((s) => grounded(s)).join(' ');
+  const keyPoints = strings(parsed.key_points, 10).filter((s) => grounded(s));
+  const examNotes = strings(parsed.exam_notes, 8).filter((s) => grounded(s));
+  const definitions = pairs(parsed.definitions, 'term', 'definition', 12)
+    .filter((d) => (sourceNorm.includes(normalizeForMatch(d.term)) || grounded(d.term, 1)) && grounded(d.definition));
+  // A date is kept only if it is written in the document (no invented dates).
+  const dates = pairs(parsed.dates, 'date', 'detail', 40).filter((d) => {
+    const ok = sourceNorm.includes(normalizeForMatch(d.date)) && groundedShare(d.detail, vocab) >= 0.5;
+    if (!ok) dropped += 1;
+    return ok;
+  });
+  const questions = pairs(parsed.questions, 'question', 'answer', 6).filter((q) => grounded(q.answer));
+  const title = typeof parsed.title === 'string' && parsed.title.trim() && groundedShare(parsed.title, vocab) >= 0.5
+    ? parsed.title.trim().slice(0, 120) : '';
+
+  if (!shortSummary && !keyPoints.length && !dates.length) {
+    throw hf.aiError('The AI produced no summary that is supported by the document.', 502, 'AI_EMPTY');
+  }
+  return {
+    title,
+    short_summary: shortSummary,
+    detailed_summary: paragraphs,
+    key_points: keyPoints,
+    exam_notes: examNotes,
+    definitions,
+    dates,
+    questions,
+    // Fields read by app versions ≤ 1.3 (kept for compatibility).
+    summary: shortSummary,
+    revision_questions: questions,
+    dropped,
+    provider: hf.provider(),
+    model: hf.chatModel(),
+    source_chars: source.length,
+    truncated,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Semantic grading
+// ---------------------------------------------------------------------------
+
+// Similarity → score mapping for the cross-check. Not learned from labelled
+// grades (none exist yet), which is why it only sets the confidence; the
+// marks come from the rubric evaluation and the teacher decides.
+const SIM_FLOOR = 0.25;
+const SIM_FULL = 0.8;
+const VERDICTS = new Set(['correct', 'partially_correct', 'incorrect', 'irrelevant']);
+
+const roundHalf = (v) => Math.round(v * 2) / 2;
+const simScore = (s) => Math.max(0, Math.min(1, (s - SIM_FLOOR) / (SIM_FULL - SIM_FLOOR)));
+
+function keywordCoverage(answer, keywords) {
+  const words = new Set(contentWords(answer));
+  const kws = keywords.map((k) => String(k).trim()).filter(Boolean);
+  const matched = kws.filter((k) => contentWords(k).some((w) => words.has(w)));
+  return { kws, matched, coverage: kws.length ? matched.length / kws.length : null };
+}
+
+/**
+ * Semantic evaluation of one answer against the expected answer / rubric.
+ * @returns {{suggested_marks, max_marks, verdict, correct_concepts, missing_concepts, incorrect_points,
+ *            feedback, reasoning, similarity, keyword_coverage, matched_keywords, missing_keywords,
+ *            confidence, needs_review, manual_required, review_reasons, method, model}}
  */
 async function gradeAnswer({ question = '', answerKey = '', keywords = [], maxMarks, studentAnswer = '' }) {
   const max = Number(maxMarks);
-  const answer = String(studentAnswer || '').trim();
+  const answer = cleanText(studentAnswer);
   const key = String(answerKey || '').trim() || keywords.join(', ');
-  const answerWords = new Set(contentWords(answer));
-  const kws = keywords.map((k) => String(k).trim()).filter(Boolean);
-  const matched = kws.filter((k) => contentWords(k).some((w) => answerWords.has(w)));
-  const coverage = kws.length ? matched.length / kws.length : null;
-  const reasons = [];
+  const { kws, matched, coverage } = keywordCoverage(answer, keywords);
+  const base = { max_marks: max, keyword_coverage: coverage === null ? null : Math.round(coverage * 100) / 100,
+    matched_keywords: matched, missing_keywords: kws.filter((k) => !matched.includes(k)), method: 'semantic', model: hf.chatModel() };
 
   if (contentWords(answer).length < 3) {
-    return { suggested_marks: 0, max_marks: max, similarity: null, keyword_coverage: coverage,
-      matched_keywords: matched, missing_keywords: kws.filter((k) => !matched.includes(k)),
-      confidence: 'low', needs_review: true, review_reasons: ['The scanned answer is too short or unreadable.'],
-      feedback: 'Very little text was read from this answer. Please check the scan.', method: 'semantic' };
+    return { ...base, suggested_marks: 0, verdict: 'irrelevant', correct_concepts: [], missing_concepts: [], incorrect_points: [],
+      similarity: null, confidence: 'low', needs_review: true, manual_required: true,
+      review_reasons: ['Very little text was read from this answer — check the scan and grade it manually.'],
+      feedback: 'The answer is blank or could not be read.', reasoning: '' };
   }
 
-  const [similarity] = await hf.similarity(answer, [key]);
-  const score = Math.max(0, Math.min(1, (similarity - SIM_FLOOR) / (SIM_FULL - SIM_FLOOR)));
-  const suggested = roundHalf(max * score);
-  if (similarity >= REVIEW_LOW && similarity <= REVIEW_HIGH) reasons.push('The answer only partly matches the answer key.');
-  if (coverage !== null && Math.abs(coverage - score) > 0.5) reasons.push('Keyword coverage and meaning similarity disagree.');
-  if (contentWords(answer).length < 8) reasons.push('The answer is very short.');
-  const confidence = reasons.length ? 'low' : (similarity >= 0.85 || similarity <= 0.25 ? 'high' : 'medium');
+  const deadline = Date.now() + 26000;
+  const validate = (o) => {
+    const p = [];
+    if (typeof o.awarded_marks !== 'number' || !Number.isFinite(o.awarded_marks) || o.awarded_marks < 0 || o.awarded_marks > max) {
+      p.push(`"awarded_marks" must be a number from 0 to ${max}.`);
+    }
+    if (!VERDICTS.has(o.verdict)) p.push('"verdict" must be one of correct, partially_correct, incorrect, irrelevant.');
+    if (typeof o.feedback !== 'string' || !o.feedback.trim()) p.push('"feedback" must be a non-empty string.');
+    return p;
+  };
+  const [evaluation, sim] = await Promise.all([
+    hf.chatJson([
+      { role: 'system', content: 'You are a fair, experienced school examiner. Judge the MEANING of the student\'s answer '
+        + 'against the expected answer, not the exact words: a correct idea expressed in different words earns the marks; '
+        + 'partially correct answers earn partial marks; irrelevant or wrong statements earn none. Ignore spelling and '
+        + 'grammar mistakes caused by handwriting or OCR. Reply with one strict JSON object only.' },
+      { role: 'user', content: `Question: ${question || '(not given)'}\nMaximum marks: ${max}\n`
+        + `Expected answer / marking points: ${key}\n${kws.length ? `Key concepts: ${kws.join(', ')}\n` : ''}`
+        + `Student answer:\n<<<\n${answer.slice(0, 4000)}\n>>>\n\n`
+        + 'Return {"awarded_marks":number (multiples of 0.5),"verdict":"correct|partially_correct|incorrect|irrelevant",'
+        + '"correct_concepts":["concepts from the expected answer the student expressed, in any wording"],'
+        + '"missing_concepts":["expected concepts not present"],"incorrect_points":["wrong statements, if any"],'
+        + '"reasoning":"one or two sentences on why these marks","feedback":"2-3 sentences of advice to the student"}' },
+    ], validate, { temperature: 0, maxTokens: 700, deadline }),
+    // The cross-check is optional: if it fails the grade stands with lower confidence.
+    hf.hasHuggingFace() ? hf.similarity(answer, [key], { deadline }).then((v) => v[0]).catch(() => null) : Promise.resolve(null),
+  ]);
 
-  let feedback = null;
-  try {
-    const content = await hf.chat([
-      { role: 'system', content: 'You are a fair school examiner. Compare the student answer with the answer key only. '
-        + 'Do not award marks. Reply in at most 3 short sentences: what is correct, and which key-point is missing.' },
-      { role: 'user', content: `Question: ${question}\nAnswer key: ${key}\nStudent answer: ${answer.slice(0, 3000)}` },
-    ], { temperature: 0.1, maxTokens: 200 });
-    feedback = content.trim().slice(0, 600);
-  } catch (_) {
-    feedback = null; // marks still come from similarity; feedback falls back below
+  const marks = Math.min(max, Math.max(0, roundHalf(evaluation.awarded_marks)));
+  const llmScore = max > 0 ? marks / max : 0;
+  const reasons = [];
+  let confidence;
+  if (sim === null) {
+    confidence = 'medium';
+    reasons.push('The meaning cross-check was unavailable, so this grade has one source only.');
+  } else {
+    const gap = Math.abs(llmScore - simScore(sim));
+    confidence = gap <= 0.3 ? 'high' : gap <= 0.5 ? 'medium' : 'low';
+    if (confidence !== 'high') reasons.push('The AI evaluation and the meaning-similarity check disagree — check this answer carefully.');
   }
-  if (!feedback) {
-    const missing = kws.filter((k) => !matched.includes(k));
-    feedback = missing.length ? `Key points not found in the answer: ${missing.join(', ')}.` : 'The answer covers the expected key points.';
+  if (evaluation.verdict === 'partially_correct' && confidence === 'high') confidence = 'medium';
+  if (evaluation.verdict === 'partially_correct') reasons.push('Partially correct — confirm the partial marks.');
+  // Short relative to what was expected (a concise correct answer is fine).
+  const keyWords = contentWords(key).length;
+  if (contentWords(answer).length < Math.min(4, Math.ceil(keyWords * 0.4))) {
+    confidence = 'low';
+    reasons.push('The answer is much shorter than the expected answer.');
   }
-  return { suggested_marks: suggested, max_marks: max, similarity: Math.round(similarity * 1000) / 1000,
-    keyword_coverage: coverage === null ? null : Math.round(coverage * 100) / 100,
-    matched_keywords: matched, missing_keywords: kws.filter((k) => !matched.includes(k)),
-    confidence, needs_review: reasons.length > 0, review_reasons: reasons, feedback, method: 'semantic' };
+  return {
+    ...base,
+    suggested_marks: marks,
+    verdict: evaluation.verdict,
+    correct_concepts: strings(evaluation.correct_concepts, 10),
+    missing_concepts: strings(evaluation.missing_concepts, 10),
+    incorrect_points: strings(evaluation.incorrect_points, 6),
+    reasoning: typeof evaluation.reasoning === 'string' ? evaluation.reasoning.trim().slice(0, 600) : '',
+    feedback: evaluation.feedback.trim().slice(0, 800),
+    similarity: sim === null ? null : Math.round(sim * 1000) / 1000,
+    confidence,
+    needs_review: confidence !== 'high' || reasons.length > 0,
+    manual_required: confidence === 'low',
+    review_reasons: reasons,
+  };
 }
 
-module.exports = { summarize, gradeAnswer, contentWords, groundedShare, splitSentences };
+module.exports = { summarize, gradeAnswer, ocrImage, cleanText, readability, contentWords, groundedShare, splitSentences };

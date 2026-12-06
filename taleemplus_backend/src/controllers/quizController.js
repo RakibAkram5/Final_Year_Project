@@ -1,4 +1,6 @@
 const prisma = require('../config/db');
+const { z } = require('zod');
+const hf = require('../services/hfClient');
 const aiQuestionService = require('../services/aiQuestionService');
 const { canReadStudent } = require('../utils/studentAccess');
 const { forbidden, notFound, badRequest } = require('../utils/apiError');
@@ -291,10 +293,26 @@ const createQuiz = async (req, res, next) => {
   }
 };
 
-// Optional AI question generation. Returns 501 (not an error) when no AI key
-// is configured, so the Flutter client transparently falls back to its offline
-// generator. Only returns raw question *items*; the client assembles the paper
-// (sections, marks, answer key) exactly as it does for offline generation.
+// AI question generation. Returns 501 (not an error) when no AI provider is
+// configured, so the app can say so and offer its offline generator. Returns
+// validated question *items* plus a report of what was requested, produced and
+// rejected; the client assembles the paper (sections, marks, answer key).
+const aiGenerateBody = z.object({
+  subject: z.string().trim().min(1, 'subject is required.').max(100),
+  classLabel: z.string().trim().max(100).default(''),
+  chapters: z.array(z.string().trim().max(120)).max(30).default([]),
+  difficulty: z.enum(['Easy', 'Medium', 'Hard', 'Mixed']).catch('Medium'),
+  language: z.enum(['en', 'ur']).catch('en'),
+  mcqCount: z.coerce.number().int().min(0).max(60).catch(10),
+  shortCount: z.coerce.number().int().min(0).max(60).catch(8),
+  longCount: z.coerce.number().int().min(0).max(20).catch(3),
+  marksPerMcq: z.coerce.number().min(0).max(20).catch(1),
+  marksPerShort: z.coerce.number().min(0).max(30).catch(2),
+  marksPerLong: z.coerce.number().min(0).max(50).catch(8),
+  // Text extracted from an uploaded PDF/DOCX/image; questions are grounded in it.
+  sourceText: z.string().max(200000).default(''),
+});
+
 const aiGenerate = async (req, res, next) => {
   try {
     if (!aiQuestionService.isConfigured()) {
@@ -304,39 +322,31 @@ const aiGenerate = async (req, res, next) => {
         message: 'AI generation is not enabled on this server.'
       });
     }
-    const { subject } = req.body || {};
-    if (!subject || !String(subject).trim()) {
-      return res
-        .status(400)
-        .json({ success: false, message: 'subject is required.' });
+    const body = aiGenerateBody.safeParse(req.body || {});
+    if (!body.success) {
+      return res.status(400).json({ success: false, message: body.error.issues[0].message });
     }
-    const items = await aiQuestionService.generateItems({
-      subject: String(subject).trim(),
-      classLabel: String(req.body.classLabel || '').trim(),
-      chapters: Array.isArray(req.body.chapters)
-        ? req.body.chapters.map((c) => String(c))
-        : [],
-      difficulty: req.body.difficulty || 'Medium',
-      mcqCount: Number(req.body.mcqCount) || 10,
-      shortCount: Number(req.body.shortCount) || 8,
-      longCount: Number(req.body.longCount) || 3,
-      // Text extracted from an uploaded PDF/DOCX/image; questions are grounded in it.
-      sourceText: typeof req.body.sourceText === 'string' ? req.body.sourceText : ''
+    const c = body.data;
+    if (c.mcqCount + c.shortCount + c.longCount === 0) {
+      return res.status(400).json({ success: false, message: 'Ask for at least one question.' });
+    }
+    const { items, report } = await aiQuestionService.generateItems({
+      ...c,
+      marks: { mcq: c.marksPerMcq, short: c.marksPerShort, long: c.marksPerLong },
     });
     if (!items.length) {
       return res.status(502).json({
         success: false,
         code: 'AI_EMPTY',
-        message: 'The AI returned no usable questions. Try again or use the '
-          + 'offline generator.'
+        message: report.grounded_in_source
+          ? 'The AI could not write questions supported by the uploaded material. Upload a clearer or longer document.'
+          : 'The AI returned no usable questions. Please try again.'
       });
     }
-    return sendSuccess(res, { items, provider: aiQuestionService.provider() });
+    return sendSuccess(res, { items, report, provider: aiQuestionService.provider(), model: hf.chatModel() });
   } catch (err) {
     if (err.status) {
-      return res
-        .status(err.status)
-        .json({ success: false, code: 'AI_ERROR', message: err.message });
+      return res.status(err.status).json({ success: false, code: err.code || 'AI_ERROR', message: err.message });
     }
     next(err);
   }

@@ -124,6 +124,9 @@ class PdfGeneratorService {
   // Urdu papers are laid out right-to-left (see [_pageTheme]).
   static pw.ThemeData? _theme;
 
+  /// The bundled-font PDF theme (Latin + Urdu), for other PDF exports.
+  static Future<pw.ThemeData> sharedTheme() => _loadTheme();
+
   static Future<pw.ThemeData> _loadTheme() async {
     if (_theme != null) return _theme!;
     try {

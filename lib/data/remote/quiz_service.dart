@@ -52,10 +52,11 @@ class QuizService {
         (res['id'] ?? '').toString(), Map<String, dynamic>.from(res as Map));
   }
 
-  /// Optional AI question generation. Returns curriculum items when the server
-  /// has an AI key configured, or `null` (not configured / upstream failure)
-  /// so the caller transparently falls back to the offline generator.
-  Future<List<BankItem>?> aiGenerateItems({
+  /// AI question generation from the server (validated items, see
+  /// `aiQuestionService.js`). Never throws: failures come back in
+  /// [AiPaperItems.errorCode] / [AiPaperItems.message] so the screen can say
+  /// what happened instead of silently switching generators.
+  Future<AiPaperItems> aiGenerateItems({
     required String subject,
     required String classLabel,
     required List<String> chapters,
@@ -63,58 +64,104 @@ class QuizService {
     required int mcqCount,
     required int shortCount,
     required int longCount,
+    double marksPerMcq = 1,
+    double marksPerShort = 2,
+    double marksPerLong = 8,
+    String language = 'en',
     String? sourceText,
   }) async {
     try {
-      final res = await _api.post('/quizzes/ai-generate', {
-        if (sourceText != null && sourceText.trim().isNotEmpty)
-          'sourceText': sourceText.length > 12000
-              ? sourceText.substring(0, 12000)
-              : sourceText,
-        'subject': subject,
-        'classLabel': classLabel,
-        'chapters': chapters,
-        'difficulty': difficulty,
-        'mcqCount': mcqCount,
-        'shortCount': shortCount,
-        'longCount': longCount,
-      });
+      final res = await _api.post(
+          '/quizzes/ai-generate',
+          {
+            if (sourceText != null && sourceText.trim().isNotEmpty)
+              'sourceText': sourceText,
+            'subject': subject,
+            'classLabel': classLabel,
+            'chapters': chapters,
+            'difficulty': difficulty,
+            'language': language,
+            'mcqCount': mcqCount,
+            'shortCount': shortCount,
+            'longCount': longCount,
+            'marksPerMcq': marksPerMcq,
+            'marksPerShort': marksPerShort,
+            'marksPerLong': marksPerLong,
+          },
+          timeout: const Duration(seconds: 70));
       final items = (res is Map ? res['items'] : null) as List?;
-      if (items == null) return null;
-      return items
-          .whereType<Map>()
-          .map((m) => _bankItemFromJson(Map<String, dynamic>.from(m)))
-          .whereType<BankItem>()
-          .toList();
-    } on ApiException {
-      // 501 (not configured) or an upstream error — caller uses offline.
-      return null;
+      if (items == null) {
+        return const AiPaperItems.failed(
+            'AI_ERROR', 'The AI service returned an unexpected response.');
+      }
+      final report = res is Map && res['report'] is Map
+          ? Map<String, dynamic>.from(res['report'] as Map)
+          : const <String, dynamic>{};
+      return AiPaperItems(
+        items: items
+            .whereType<Map>()
+            .map((m) => bankItemFromJson(Map<String, dynamic>.from(m)))
+            .whereType<BankItem>()
+            .toList(),
+        report: report,
+        model: res is Map ? res['model']?.toString() : null,
+      );
+    } on ApiException catch (e) {
+      if (e.statusCode == 501) {
+        return const AiPaperItems.failed(
+            'AI_NOT_CONFIGURED', 'AI generation is not enabled on the server.');
+      }
+      return AiPaperItems.failed(e.code ?? 'AI_ERROR', e.message);
     } catch (_) {
-      return null;
+      return const AiPaperItems.failed('NETWORK',
+          'Could not reach the AI service. Check the connection and try again.');
     }
   }
 
-  BankItem? _bankItemFromJson(Map<String, dynamic> m) {
+  /// One validated server item as a [BankItem]. MCQs without a valid answer
+  /// key are rejected (never defaulted to option A). The teacher-only answer
+  /// keeps the MCQ explanation and the long-question marking scheme.
+  static BankItem? bankItemFromJson(Map<String, dynamic> m) {
     final typeStr = (m['type'] ?? '').toString();
-    final type = QuestionType.values.firstWhere(
-      (t) => t.name == typeStr,
-      orElse: () => QuestionType.short,
-    );
+    final type =
+        QuestionType.values.where((t) => t.name == typeStr).firstOrNull;
+    if (type == null) return null;
     final text = (m['text'] ?? '').toString().trim();
     if (text.isEmpty) return null;
     final options = (m['options'] as List?)?.map((e) => e.toString()).toList();
-    if (type == QuestionType.mcq && (options == null || options.length < 4)) {
+    final correct = (m['correctIndex'] as num?)?.toInt();
+    if (type == QuestionType.mcq &&
+        (options == null ||
+            options.length != 4 ||
+            correct == null ||
+            correct < 0 ||
+            correct > 3)) {
       return null;
     }
+    var answer = (m['answer'] ?? '').toString().trim();
+    final explanation = (m['explanation'] ?? '').toString().trim();
+    if (type == QuestionType.mcq) {
+      answer = '${String.fromCharCode(65 + correct!)}) ${options![correct]}'
+          '${explanation.isEmpty ? '' : '\nExplanation: $explanation'}';
+    }
+    final scheme = (m['markingScheme'] as List?)
+            ?.whereType<Map>()
+            .where((p) => p['point'] != null && p['marks'] is num)
+            .map((p) =>
+                '• ${p['point']} (${_fmtMarks((p['marks'] as num).toDouble())} marks)')
+            .toList() ??
+        const <String>[];
+    if (type == QuestionType.long && scheme.isNotEmpty) {
+      answer = '$answer\n\nMarking scheme:\n${scheme.join('\n')}';
+    }
+    if (type != QuestionType.mcq && answer.isEmpty) return null;
     return BankItem(
       type: type,
       chapter: (m['chapter'] ?? '').toString(),
       text: text,
       options: type == QuestionType.mcq ? options : null,
-      correctIndex: type == QuestionType.mcq
-          ? ((m['correctIndex'] as num?)?.toInt() ?? 0).clamp(0, 3)
-          : null,
-      answer: (m['answer'] ?? '').toString(),
+      correctIndex: type == QuestionType.mcq ? correct : null,
+      answer: answer,
       keywords: (m['keywords'] as List?)?.map((e) => e.toString()).toList() ??
           const [],
       difficulty: ['Easy', 'Medium', 'Hard'].contains(m['difficulty'])
@@ -122,6 +169,9 @@ class QuizService {
           : 'Medium',
     );
   }
+
+  static String _fmtMarks(double v) =>
+      v == v.roundToDouble() ? v.toStringAsFixed(0) : v.toStringAsFixed(1);
 
   Future<void> updateQuestions(
       String quizId, List<QuizQuestion> questions) async {
@@ -287,4 +337,33 @@ class QuizService {
     DataChanges.notify(DataTopics.marks);
     return _submission(res);
   }
+}
+
+/// Items from the AI question generator, or why there are none.
+class AiPaperItems {
+  final List<BankItem> items;
+
+  /// Server report: requested / produced counts per type, rejected items by
+  /// reason, whether the questions were grounded in uploaded material.
+  final Map<String, dynamic> report;
+  final String? model;
+  final String? errorCode; // AI_NOT_CONFIGURED, AI_QUOTA, NETWORK, …
+  final String? message;
+
+  const AiPaperItems({required this.items, this.report = const {}, this.model})
+      : errorCode = null,
+        message = null;
+  const AiPaperItems.failed(this.errorCode, this.message)
+      : items = const [],
+        report = const {},
+        model = null;
+
+  bool get ok => errorCode == null && items.isNotEmpty;
+  bool get notConfigured => errorCode == 'AI_NOT_CONFIGURED';
+
+  int produced(String type) =>
+      ((report['produced'] as Map?)?[type] as num?)?.toInt() ?? 0;
+  int requested(String type) =>
+      ((report['requested'] as Map?)?[type] as num?)?.toInt() ?? 0;
+  bool get groundedInSource => report['grounded_in_source'] == true;
 }

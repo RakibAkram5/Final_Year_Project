@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+## [1.4.0] — 2026-12-06
+
+### Added
+* One server AI layer (`hfClient.js`) for every AI feature. Chat goes through any OpenAI-compatible provider (`AI_API_KEY`, `AI_BASE_URL`, `AI_MODEL`; production uses Groq `openai/gpt-oss-120b`) or through Hugging Face (`HF_API_TOKEN`), which also provides vision OCR and similarity. Retries, deadline, typed errors (`AI_AUTH`, `AI_QUOTA`, `AI_RATE_LIMITED`, `AI_TIMEOUT`, `AI_INVALID`). Keys stay on the server.
+* AI Notes Summarizer: readability gate (unreadable files get no summary), structured summary (short and detailed summary, important points, exam notes, definitions, dates, questions) with every item checked against the document. Title, file name, copy, PDF download and regenerate.
+* Smart Grader: rubric evaluation with verdict, correct, missing and incorrect concepts, reasoning, feedback and high/medium/low confidence. Low confidence or a failed AI call requires manual marks. Publishing still needs per-answer approval.
+* AI Test Generator: MCQs with four distinct options, a validated answer key and an explanation; short answers; long answers with a balanced marking scheme; Easy/Medium/Hard/Mixed; duplicate and grounding checks; a generation report. AI papers are built only from validated AI items.
+* `POST /ai/ocr` (vision model) for photos and scanned PDF pages, with on-device OCR as a labelled fallback.
+* Recommended Actions show challan numbers and subject teachers.
+* `scripts/ai-live-check.js`: a real-API check that never prints the key.
+
+### Fixed
+* Offline TextRank no longer merges calendar and table lines into one sentence. Scan noise and repeated headers are cleaned before summarizing.
+* AI MCQs without an answer key are dropped instead of defaulting to option A. The full uploaded source is sent (previously cut to 12,000 characters).
+* The old default model (`Qwen2.5-7B-Instruct`) is no longer served by Hugging Face. v2 function `maxDuration` raised to 60 s.
+
 ### Security
 * Backend dependencies patched: `zod` 3 → 4.6.7 (high), `@vercel/blob` 2.9.0 with `@vercel/oidc` overridden to ^4.0.6 (high chain), `cross-spawn` overridden to ^7.1.1 (critical), `uuid` overridden to ^11.1.1 for `exceljs` (moderate). `npm audit --omit=dev`: 12 → 5 advisories, 0 critical and 0 high.
 * Accepted residual: one moderate `glob` advisory (absolute `ignore` bypass) reached only through `exceljs` → `archiver` 5. `exceljs` only appends in-memory buffers and never calls archiver's glob/directory APIs. `archiver` 8 (the only patched version) is ESM-only and cannot be `require()`d by `exceljs` under Jest.

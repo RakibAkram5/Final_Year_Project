@@ -1,4 +1,5 @@
 import '../data/remote/ai_text_service.dart';
+import 'text_cleaner.dart';
 import 'text_rank_summarizer.dart';
 import 'tfidf_grader.dart';
 
@@ -13,9 +14,13 @@ class OfflineStudyTools {
       caseSensitive: false);
 
   /// TextRank summary + key points + revision questions built only from
-  /// sentences found in [text].
-  static StudySummary summarize(String text) {
-    final ranked = TextRankSummarizer.summarize(text, maxSentences: 10);
+  /// sentences found in [text], or null when the text is too noisy or short
+  /// to summarize (so a blurred scan never produces a "summary").
+  static StudySummary? summarize(String text) {
+    final cleaned = TextCleaner.clean(text);
+    if (!TextCleaner.isReadable(cleaned)) return null;
+    final ranked = TextRankSummarizer.summarize(cleaned, maxSentences: 10);
+    if (ranked.isEmpty) return null;
     final summary = ranked.take(4).join(' ');
     final keyPoints = ranked.take(6).toList();
     final questions = <({String question, String answer})>[];
@@ -91,7 +96,8 @@ class OfflineStudyTools {
         'The scanned answer is too short or unreadable.',
       if (score >= 0.3 && score <= 0.7)
         'The answer only partly matches the answer key.',
-      'Offline keyword matching cannot judge meaning or paraphrases.',
+      'Offline keyword matching cannot judge meaning or paraphrases — '
+          'grade this answer yourself.',
     ];
     final marks = (maxMarks * score * 2).round() / 2;
     return GradeSuggestion(
@@ -101,6 +107,8 @@ class OfflineStudyTools {
       missingKeywords: missing,
       confidence: 'low',
       needsReview: true,
+      // A keyword count is only a hint: the teacher enters the marks.
+      manualRequired: true,
       reviewReasons: reasons,
       feedback: missing.isEmpty
           ? 'All grading keywords were found in the answer.'
