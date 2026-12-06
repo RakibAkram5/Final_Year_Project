@@ -2,7 +2,9 @@
  * Admin AI Insights endpoints (mounted under /api/v2/admin/ml, ADMIN only).
  *
  *   GET  /insights                      dashboard (optionally ?sectionId=)
- *   GET  /insights/students             paginated, searchable student risk list
+ *   GET  /insights/students             paginated, searchable student risk list;
+ *                                       ?recommendation=<id> lists exactly the
+ *                                       students behind one recommended action
  *   GET  /insights/students/:studentId  one student's risk details and history
  *   POST /insights/ask                  answers a question from computed data
  *
@@ -195,14 +197,76 @@ const dashboard = async (req, res, next) => {
   } catch (error) { return next(error); }
 };
 
+const RECOMMENDATION_ID = /^(attendance|declining|fees_overdue|fee_risk|forecast|subject:.{1,100})$/;
+
 const listQuery = z.object({
   search: z.string().trim().max(100).optional(),
   risk: z.enum(['high', 'medium', 'low', 'insufficient_data', 'attention']).optional(),
+  recommendation: z.string().trim().regex(RECOMMENDATION_ID).optional(),
   sectionId: sectionParam,
-  sort: z.enum(['priority', 'name', 'average']).default('priority'),
+  // 'recommendation' keeps the order the recommendation ranks its students in.
+  sort: z.enum(['priority', 'name', 'average', 'recommendation']).optional(),
   page: z.coerce.number().int().min(1).max(10000).default(1),
   pageSize: z.coerce.number().int().min(1).max(100).default(20),
 });
+
+const challanStatus = (c, now) => {
+  const open = c.status !== 'PAID' || !c.paidAt || new Date(c.paidAt) > now;
+  if (!open) return 'PAID';
+  return c.status === 'OVERDUE' || new Date(c.dueDate) < now ? 'OVERDUE' : 'PENDING';
+};
+
+/** Linked parents' contact details (admin-only route, academy-scoped). */
+async function parentContacts(academyId, studentIds) {
+  if (!studentIds.length) return new Map();
+  const links = await prisma.parentStudent.findMany({
+    where: { studentId: { in: studentIds }, student: { academyId }, parent: { academyId } },
+    select: { studentId: true, parent: { select: { fullName: true, phoneNumber: true, email: true } } },
+  });
+  const out = new Map();
+  for (const l of links) {
+    out.set(l.studentId, [...(out.get(l.studentId) || []),
+      { name: l.parent.fullName, phone: l.parent.phoneNumber || null, email: l.parent.email || null }]);
+  }
+  return out;
+}
+
+/**
+ * The record-level facts a recommendation is based on, for one student, so the
+ * drill-down shows why the student is on the list (and nothing invented).
+ */
+function focusFacts(rec, member, data, parents) {
+  const p = member.p;
+  const focus = { reason: member.detail, subjects: p.subjects.map((s) => ({ subject: s.subject, average: s.average, latest: s.latest, assessments: s.assessments })) };
+  const recentMarks = (subject) => data.records.marks
+    .filter((m) => m.studentId === p.studentId && (!subject || m.subject === subject))
+    .sort((a, b) => new Date(a.date) - new Date(b.date)).slice(-6)
+    .map((m) => ({ date: m.date, title: m.title, subject: m.subject, percentage: round(m.percentage) }));
+  if (rec.category === 'attendance') {
+    focus.attendance = p.attendance;
+    focus.parents = parents.get(p.studentId) || [];
+  } else if (rec.category === 'fees') {
+    focus.fees = p.fees;
+    focus.challans = data.records.challans.filter((c) => c.studentId === p.studentId)
+      .map((c) => ({ ...c, state: challanStatus(c, data.now) }))
+      .filter((c) => c.state !== 'PAID')
+      .sort((a, b) => new Date(a.dueDate) - new Date(b.dueDate))
+      .map((c) => ({ period: c.billingPeriod, label: insights.monthLabel(c.billingPeriod || monthKey(c.dueDate)),
+        amount: round(c.totalAmount, 2), dueDate: c.dueDate, status: c.state }));
+    focus.parents = parents.get(p.studentId) || [];
+    if (rec.id === 'fee_risk') focus.fee_risk = p.fee_risk;
+  } else if (rec.id === 'declining') {
+    focus.declines = p.declines;
+    focus.recent_marks = recentMarks(null);
+  } else if (rec.id === 'forecast') {
+    focus.forecast = { ...p.forecast, reliability: data.models.academic.reliability || null };
+    focus.recent_marks = recentMarks(p.forecast?.subject);
+  } else if (rec.subject) {
+    focus.subject = p.subjects.find((s) => s.subject === rec.subject) || null;
+    focus.recent_marks = recentMarks(rec.subject);
+  }
+  return focus;
+}
 
 const students = async (req, res, next) => {
   try {
@@ -212,21 +276,45 @@ const students = async (req, res, next) => {
     const data = await academyInsights(req.academyId, { refresh: req.query.refresh === '1' });
     if (!requireSection(data, q.sectionId, res)) return undefined;
     const scoped = scopeProfiles(data, q.sectionId);
+    // A recommendation narrows the list to exactly the students behind it
+    // (same rules as the dashboard card). If it no longer applies, the list
+    // is empty and `recommendation` is null, so the app shows an empty state.
+    const rec = q.recommendation
+      ? insights.recommendationMembers(q.recommendation, { records: data.records, profiles: scoped, models: data.models })
+      : null;
+    const pool = q.recommendation ? (rec ? rec.members.map((m) => m.p) : []) : scoped;
     const counts = { high: 0, medium: 0, low: 0, insufficient_data: 0 };
-    for (const p of scoped) counts[p.risk] += 1;
+    for (const p of pool) counts[p.risk] += 1;
     const needle = (q.search || '').toLowerCase();
-    let rows = scoped.filter((p) => (!q.risk || (q.risk === 'attention' ? ['high', 'medium'].includes(p.risk) : p.risk === q.risk))
+    let rows = pool.filter((p) => (!q.risk || (q.risk === 'attention' ? ['high', 'medium'].includes(p.risk) : p.risk === q.risk))
       && (!needle || p.name.toLowerCase().includes(needle) || String(p.rollNumber || '').toLowerCase().includes(needle)));
+    const sort = q.sort || (q.recommendation ? 'recommendation' : 'priority');
     const byName = (a, b) => a.name.localeCompare(b.name);
-    rows = rows.sort(q.sort === 'name' ? byName
-      : q.sort === 'average' ? (a, b) => (a.average ?? 101) - (b.average ?? 101) || byName(a, b)
-        : (a, b) => b.priority - a.priority || byName(a, b));
+    if (sort !== 'recommendation' || !q.recommendation) {
+      rows = rows.sort(sort === 'name' ? byName
+        : sort === 'average' ? (a, b) => (a.average ?? 101) - (b.average ?? 101) || byName(a, b)
+          : (a, b) => b.priority - a.priority || byName(a, b));
+    }
     const total = rows.length;
     const start = (q.page - 1) * q.pageSize;
+    const pageRows = rows.slice(start, start + q.pageSize);
+    let items = pageRows.map(insights.summarize);
+    if (rec) {
+      const byId = new Map(rec.members.map((m) => [m.p.studentId, m]));
+      const parents = ['attendance', 'fees'].includes(rec.category)
+        ? await parentContacts(req.academyId, pageRows.map((p) => p.studentId)) : new Map();
+      items = items.map((item) => ({ ...item, focus: focusFacts(rec, byId.get(item.studentId), data, parents) }));
+    }
+    const { members: _members, ...header } = rec || {};
     return res.json({ success: true, data: {
-      items: rows.slice(start, start + q.pageSize).map(insights.summarize),
+      items,
       page: q.page, pageSize: q.pageSize, total, totalPages: Math.max(1, Math.ceil(total / q.pageSize)),
       counts, sections: data.sections, generated_at: data.now.toISOString(),
+      ...(q.recommendation ? {
+        recommendation_id: q.recommendation,
+        recommendation: rec ? { ...header, count: rec.members.length } : null,
+        ai: rec && rec.id === 'forecast' ? data.models.academic : (rec && rec.id === 'fee_risk' ? data.models.fee : undefined),
+      } : {}),
     } });
   } catch (error) { return next(error); }
 };
@@ -313,4 +401,4 @@ const ask = async (req, res, next) => {
   } catch (error) { return next(error); }
 };
 
-module.exports = { dashboard, students, student, ask, _clearCache: () => CACHE.clear() };
+module.exports = { dashboard, students, student, ask, _clearCache: () => CACHE.clear(), _focusFacts: focusFacts };

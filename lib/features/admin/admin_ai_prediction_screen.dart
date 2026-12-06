@@ -626,11 +626,16 @@ class _RecommendationsCard extends StatelessWidget {
   final VoidCallback onViewAll;
   const _RecommendationsCard({required this.data, required this.onViewAll});
 
-  static IconData _icon(String category) => switch (category) {
-        'attendance' => Icons.event_busy_rounded,
-        'fees' => Icons.receipt_long_rounded,
-        _ => Icons.school_rounded,
-      };
+  static IconData _icon(String category) => recommendationIcon(category);
+
+  /// Opens the drill-down: exactly the students behind this action, in the
+  /// class section the dashboard is showing.
+  void _open(BuildContext context, Recommendation r) => Navigator.push(
+      context,
+      MaterialPageRoute(
+          settings: RouteSettings(name: 'recommendation:${r.id}'),
+          builder: (_) => StudentRiskScreen(
+              recommendation: r, initialSectionId: data.sectionId)));
 
   @override
   Widget build(BuildContext context) {
@@ -655,16 +660,10 @@ class _RecommendationsCard extends StatelessWidget {
               gap: 12,
               children: [
                 for (final r in recs)
-                  Container(
-                    padding: const EdgeInsets.all(14),
-                    decoration: BoxDecoration(
-                      color: c.surfaceAlt.withValues(alpha: 0.6),
-                      borderRadius: BorderRadius.circular(12),
-                      border: Border(
-                          left: BorderSide(
-                              color: r.priority == 'high' ? p.critical : p.warn,
-                              width: 3)),
-                    ),
+                  _RecommendationTile(
+                    accent: r.priority == 'high' ? p.critical : p.warn,
+                    semanticLabel: 'Open: ${r.title}',
+                    onOpen: () => _open(context, r),
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
@@ -730,11 +729,92 @@ class _RecommendationsCard extends StatelessWidget {
                             ],
                           ),
                         ],
+                        const SizedBox(height: 10),
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.end,
+                          children: [
+                            Text(
+                                r.count == 0
+                                    ? 'View details'
+                                    : 'View ${r.count} student${r.count == 1 ? '' : 's'}',
+                                style: TextStyle(
+                                    color: c.accentText,
+                                    fontSize: 12.5,
+                                    fontWeight: FontWeight.w700)),
+                            const SizedBox(width: 2),
+                            Icon(Icons.arrow_forward_rounded,
+                                size: 16, color: c.accentText),
+                          ],
+                        ),
                       ],
                     ),
                   ),
               ],
             ),
+    );
+  }
+}
+
+/// A recommendation card: the whole card opens its drill-down. Keeps the
+/// card's look; adds a hover lift, a click cursor, focus/keyboard support and
+/// an ink ripple. Student chips inside stay separately tappable.
+class _RecommendationTile extends StatefulWidget {
+  final Color accent;
+  final String semanticLabel;
+  final VoidCallback onOpen;
+  final Widget child;
+  const _RecommendationTile(
+      {required this.accent,
+      required this.semanticLabel,
+      required this.onOpen,
+      required this.child});
+
+  @override
+  State<_RecommendationTile> createState() => _RecommendationTileState();
+}
+
+class _RecommendationTileState extends State<_RecommendationTile> {
+  bool _hover = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.appColors;
+    final radius = BorderRadius.circular(12);
+    return Semantics(
+      button: true,
+      label: widget.semanticLabel,
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 140),
+        decoration: BoxDecoration(
+          borderRadius: radius,
+          boxShadow: _hover
+              ? [
+                  BoxShadow(
+                      color: widget.accent.withValues(alpha: 0.18),
+                      blurRadius: 14,
+                      offset: const Offset(0, 4))
+                ]
+              : const [],
+        ),
+        child: Material(
+          color: c.surfaceAlt.withValues(alpha: _hover ? 0.85 : 0.6),
+          borderRadius: radius,
+          clipBehavior: Clip.antiAlias,
+          child: InkWell(
+            onTap: widget.onOpen,
+            onHover: (v) => setState(() => _hover = v),
+            mouseCursor: SystemMouseCursors.click,
+            child: Container(
+              padding: const EdgeInsets.all(14),
+              decoration: BoxDecoration(
+                border:
+                    Border(left: BorderSide(color: widget.accent, width: 3)),
+              ),
+              child: widget.child,
+            ),
+          ),
+        ),
+      ),
     );
   }
 }

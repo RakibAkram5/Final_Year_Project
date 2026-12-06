@@ -28,9 +28,13 @@ class InsightsService {
     return InsightsDashboard.fromJson(_map(res));
   }
 
+  /// [recommendation] narrows the list to exactly the students behind one
+  /// recommended action (its id from the dashboard); each item then carries
+  /// the record-level facts that action is based on ([StudentRiskSummary.focus]).
   Future<StudentRiskPage> students({
     String? search,
     String? risk,
+    String? recommendation,
     String? sectionId,
     String sort = 'priority',
     int page = 1,
@@ -39,6 +43,7 @@ class InsightsService {
     final query = _query({
       'search': search,
       'risk': risk,
+      'recommendation': recommendation,
       'sectionId': sectionId,
       'sort': sort,
       'page': '$page',
@@ -404,6 +409,8 @@ class StudentRiskSummary {
   final List<String> concerns;
   final String primaryAction;
   final bool isDemo; // seeded demo/test record
+  /// Only in a recommendation drill-down: why the student is on that list.
+  final RecommendationFocus? focus;
 
   const StudentRiskSummary({
     required this.studentId,
@@ -422,6 +429,7 @@ class StudentRiskSummary {
     this.concerns = const [],
     this.primaryAction = '',
     this.isDemo = false,
+    this.focus,
   });
 
   factory StudentRiskSummary.fromJson(Map<String, dynamic> j) =>
@@ -442,7 +450,157 @@ class StudentRiskSummary {
         concerns: _list(j['concerns']).map((e) => '$e').toList(),
         primaryAction: _str(j['primary_action']),
         isDemo: j['is_demo'] == true,
+        focus: j['focus'] is Map
+            ? RecommendationFocus.fromJson(_map(j['focus']))
+            : null,
       );
+}
+
+/// The record-level facts a recommended action is based on, for one student.
+/// Which parts are filled depends on the recommendation's category.
+class RecommendationFocus {
+  final String reason;
+  final List<SubjectFocus> subjects;
+  final SubjectFocus? subject;
+  final AttendanceFacts? attendance;
+  final List<ParentContact> parents;
+  final double overdueAmount, outstanding;
+  final int overdueChallans;
+  final List<OpenChallan> challans;
+  final String? feeRisk;
+  final List<MarkDecline> declines;
+  final List<RecentMark> recentMarks;
+  final ForecastFocus? forecast;
+
+  const RecommendationFocus({
+    this.reason = '',
+    this.subjects = const [],
+    this.subject,
+    this.attendance,
+    this.parents = const [],
+    this.overdueAmount = 0,
+    this.outstanding = 0,
+    this.overdueChallans = 0,
+    this.challans = const [],
+    this.feeRisk,
+    this.declines = const [],
+    this.recentMarks = const [],
+    this.forecast,
+  });
+
+  factory RecommendationFocus.fromJson(Map<String, dynamic> j) {
+    final fees = _map(j['fees']);
+    return RecommendationFocus(
+      reason: _str(j['reason']),
+      subjects: _list(j['subjects'])
+          .map((e) => SubjectFocus.fromJson(_map(e)))
+          .toList(),
+      subject: j['subject'] is Map
+          ? SubjectFocus.fromJson(_map(j['subject']))
+          : null,
+      attendance: j['attendance'] is Map
+          ? AttendanceFacts.fromJson(_map(j['attendance']))
+          : null,
+      parents: _list(j['parents'])
+          .map((e) => ParentContact.fromJson(_map(e)))
+          .toList(),
+      overdueAmount: _double(fees['overdue_amount']) ?? 0,
+      outstanding: _double(fees['outstanding']) ?? 0,
+      overdueChallans: _int(fees['overdue_challans']) ?? 0,
+      challans: _list(j['challans'])
+          .map((e) => OpenChallan.fromJson(_map(e)))
+          .toList(),
+      feeRisk: j['fee_risk']?.toString(),
+      declines: _list(j['declines'])
+          .map((e) => MarkDecline.fromJson(_map(e)))
+          .toList(),
+      recentMarks: _list(j['recent_marks'])
+          .map((e) => RecentMark.fromJson(_map(e)))
+          .toList(),
+      forecast: j['forecast'] is Map
+          ? ForecastFocus.fromJson(_map(j['forecast']))
+          : null,
+    );
+  }
+}
+
+class SubjectFocus {
+  final String subject;
+  final double? average, latest;
+  final int assessments;
+  const SubjectFocus(this.subject, this.average, this.latest, this.assessments);
+  factory SubjectFocus.fromJson(Map<String, dynamic> j) => SubjectFocus(
+      _str(j['subject']),
+      _double(j['average']),
+      _double(j['latest']),
+      _int(j['assessments']) ?? 0);
+}
+
+class AttendanceFacts {
+  final double? pct;
+  final int present, late, absent, total;
+  const AttendanceFacts(
+      this.pct, this.present, this.late, this.absent, this.total);
+  factory AttendanceFacts.fromJson(Map<String, dynamic> j) => AttendanceFacts(
+      _double(j['pct']),
+      _int(j['present']) ?? 0,
+      _int(j['late']) ?? 0,
+      _int(j['absent']) ?? 0,
+      _int(j['total']) ?? 0);
+}
+
+class ParentContact {
+  final String name;
+  final String? phone, email;
+  const ParentContact(this.name, this.phone, this.email);
+  factory ParentContact.fromJson(Map<String, dynamic> j) => ParentContact(
+      _str(j['name'], 'Parent'),
+      j['phone']?.toString(),
+      j['email']?.toString());
+}
+
+class OpenChallan {
+  final String label, status;
+  final double amount;
+  final DateTime? dueDate;
+  const OpenChallan(this.label, this.amount, this.dueDate, this.status);
+  factory OpenChallan.fromJson(Map<String, dynamic> j) => OpenChallan(
+      _str(j['label'], _str(j['period'])),
+      _double(j['amount']) ?? 0,
+      ApiClient.parseDate(j['dueDate']),
+      _str(j['status'], 'PENDING'));
+}
+
+class MarkDecline {
+  final String subject;
+  final List<double> values;
+  const MarkDecline(this.subject, this.values);
+  factory MarkDecline.fromJson(Map<String, dynamic> j) => MarkDecline(
+      _str(j['subject']),
+      _list(j['values']).map((e) => _double(e)).whereType<double>().toList());
+}
+
+class RecentMark {
+  final DateTime? date;
+  final String title, subject;
+  final double? percentage;
+  const RecentMark(this.date, this.title, this.subject, this.percentage);
+  factory RecentMark.fromJson(Map<String, dynamic> j) => RecentMark(
+      ApiClient.parseDate(j['date']),
+      _str(j['title']),
+      _str(j['subject']),
+      _double(j['percentage']));
+}
+
+class ForecastFocus {
+  final String subject;
+  final double? predicted;
+  final String? reliability;
+  const ForecastFocus(this.subject, this.predicted, this.reliability);
+  factory ForecastFocus.fromJson(Map<String, dynamic> j) => ForecastFocus(
+      _str(j['subject']),
+      _double(j['predicted']),
+      j['reliability']?.toString());
 }
 
 class StudentRiskPage {
@@ -450,6 +608,11 @@ class StudentRiskPage {
   final int page, pageSize, total, totalPages;
   final Map<String, int> counts;
   final List<SectionOption> sections;
+
+  /// Set when the list was requested for a recommendation; [recommendation]
+  /// is null when that action no longer applies to any student.
+  final String? recommendationId;
+  final Recommendation? recommendation;
   const StudentRiskPage({
     this.items = const [],
     this.page = 1,
@@ -458,6 +621,8 @@ class StudentRiskPage {
     this.totalPages = 1,
     this.counts = const {},
     this.sections = const [],
+    this.recommendationId,
+    this.recommendation,
   });
   bool get hasMore => page < totalPages;
   factory StudentRiskPage.fromJson(Map<String, dynamic> j) => StudentRiskPage(
@@ -472,6 +637,10 @@ class StudentRiskPage {
         sections: _list(j['sections'])
             .map((e) => SectionOption.fromJson(_map(e)))
             .toList(),
+        recommendationId: j['recommendation_id']?.toString(),
+        recommendation: j['recommendation'] is Map
+            ? Recommendation.fromJson(_map(j['recommendation']))
+            : null,
       );
 }
 
