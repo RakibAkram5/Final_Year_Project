@@ -237,21 +237,32 @@ class AiTextService {
     }
   }
 
+  static const timeoutMessage = 'Request timed out, please try again.';
+  static const tooLargeMessage =
+      'Document too large. Please upload a shorter document or split it into parts.';
+
+  /// The message shown for an AI error code (shared by every AI screen).
+  static String friendlyError(String? code, String message) => switch (code) {
+        'UNREADABLE' => message,
+        'AI_TIMEOUT' || 'TIMEOUT' => timeoutMessage,
+        'DOCUMENT_TOO_LARGE' => tooLargeMessage,
+        'AI_RATE_LIMITED' =>
+          'The AI service is busy right now. Please try again in a minute.',
+        'AI_QUOTA' =>
+          'The AI service has reached its usage limit. Please try again later.',
+        'NETWORK' =>
+          'Could not reach the AI service. Check the connection and try again.',
+        _ => 'The AI service failed: $message',
+      };
+
   void _fail(Object e, String notConfigured) {
     if (e is ApiException) {
       lastErrorCode = e.statusCode == 501
           ? 'AI_NOT_CONFIGURED'
           : (e.code ?? (e.statusCode == null ? 'NETWORK' : 'AI_ERROR'));
-      lastFallbackReason = switch (lastErrorCode) {
-        'AI_NOT_CONFIGURED' => notConfigured,
-        'UNREADABLE' => e.message,
-        'AI_RATE_LIMITED' =>
-          'The AI service is busy right now. Please try again in a minute.',
-        'AI_QUOTA' =>
-          'The AI service has reached its usage limit. Please try again later.',
-        'AI_TIMEOUT' => 'The AI service took too long to respond. Try again.',
-        _ => 'The AI service failed: ${e.message}',
-      };
+      lastFallbackReason = lastErrorCode == 'AI_NOT_CONFIGURED'
+          ? notConfigured
+          : friendlyError(lastErrorCode, e.message);
     } else {
       lastErrorCode = 'NETWORK';
       lastFallbackReason =

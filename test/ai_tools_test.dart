@@ -597,4 +597,13 @@ void main() {
       expect(mixed.quiz!.questions, hasLength(2));
     });
   });
+
+  test('timeouts and oversized documents get friendly messages', () {
+    expect(AiTextService.friendlyError('AI_TIMEOUT', 'x'),
+        'Request timed out, please try again.');
+    expect(AiTextService.friendlyError('TIMEOUT', 'x'),
+        'Request timed out, please try again.');
+    expect(AiTextService.friendlyError('DOCUMENT_TOO_LARGE', 'x'),
+        startsWith('Document too large'));
+  });
 }

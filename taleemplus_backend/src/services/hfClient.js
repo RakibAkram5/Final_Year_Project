@@ -48,6 +48,12 @@ const aiError = (message, status = 502, code = 'AI_ERROR') => Object.assign(new 
 const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
 const RETRYABLE = new Set([408, 425, 429, 500, 502, 503, 504]);
 
+/** User-facing messages for the two failures a user can act on. */
+const TIMEOUT_MESSAGE = 'Request timed out, please try again.';
+const TOO_LARGE_MESSAGE = 'Document too large. Please upload a shorter document or split it into parts.';
+const timeoutError = () => aiError(TIMEOUT_MESSAGE, 504, 'AI_TIMEOUT');
+const tooLargeError = () => aiError(TOO_LARGE_MESSAGE, 413, 'DOCUMENT_TOO_LARGE');
+
 /**
  * POST JSON with a timeout, bounded retries (429/5xx/timeouts, honouring
  * Retry-After up to 4 s) and an overall deadline so a route always answers
@@ -73,6 +79,8 @@ async function post(url, body, { auth, deadline = Date.now() + 55000 } = {}) {
       // Auth, quota and bad-request errors would fail the same way again: no retry.
       if (status === 401 || status === 403) throw Object.assign(aiError('The AI provider rejected the server\'s API token.', 502, 'AI_AUTH'), { fatal: true });
       if (status === 402) throw Object.assign(aiError('The AI provider\'s usage credits are exhausted.', 503, 'AI_QUOTA'), { fatal: true });
+      // 413: the request is bigger than the provider accepts — retrying cannot help.
+      if (status === 413) throw Object.assign(tooLargeError(), { fatal: true });
       lastError = status === 429
         ? aiError('The AI provider is rate-limiting requests. Please try again in a minute.', 429, 'AI_RATE_LIMITED')
         : aiError(`The AI provider returned ${status}.`, status === 503 ? 503 : 502, status === 400 || status === 404 || status === 422 ? 'AI_BAD_REQUEST' : 'AI_ERROR');
@@ -81,13 +89,16 @@ async function post(url, body, { auth, deadline = Date.now() + 55000 } = {}) {
       await sleep(Math.min(4000, Number.isFinite(after) && after > 0 ? after * 1000 : 800 * (attempt + 1)));
     } catch (error) {
       if (error.fatal) throw error;
-      lastError = error.code ? error : aiError(error.name === 'AbortError'
-        ? 'The AI provider did not respond in time.' : 'The AI provider could not be reached.', 504, 'AI_TIMEOUT');
+      // Only our own typed errors pass through: a DOMException AbortError also
+      // has a (numeric) `code`, which must not leak to the client untyped.
+      if (typeof error.code === 'string' && error.status) lastError = error;
+      else if (error.name === 'AbortError' || error.name === 'TimeoutError') lastError = timeoutError();
+      else lastError = aiError('The AI provider could not be reached.', 503, 'AI_UNAVAILABLE');
     } finally {
       clearTimeout(timer);
     }
   }
-  throw lastError || aiError('The AI request ran out of time.', 504, 'AI_TIMEOUT');
+  throw lastError || timeoutError();
 }
 
 const stripThinking = (text) => String(text || '').replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
@@ -115,7 +126,7 @@ async function chat(messages, { temperature = 0.2, maxTokens = 1800, model, dead
     return await chatOnce(primary, messages, { temperature, maxTokens, deadline });
   } catch (error) {
     const backup = model ? '' : fallbackChatModel();
-    if (!backup || ['AI_AUTH', 'AI_QUOTA', 'AI_RATE_LIMITED'].includes(error.code) || deadline - Date.now() < 5000) throw error;
+    if (!backup || ['AI_AUTH', 'AI_QUOTA', 'AI_RATE_LIMITED', 'DOCUMENT_TOO_LARGE'].includes(error.code) || deadline - Date.now() < 5000) throw error;
     return chatOnce(backup, messages, { temperature, maxTokens, deadline });
   }
 }
@@ -192,7 +203,8 @@ const describe = () => ({
 });
 
 module.exports = {
-  isConfigured, hasHuggingFace, provider, describe, aiError,
+  isConfigured, hasHuggingFace, provider, describe, aiError, timeoutError, tooLargeError,
+  TIMEOUT_MESSAGE, TOO_LARGE_MESSAGE,
   chat, chatJson, vision, similarity, parseJsonObject,
   chatModel, visionModel, embedModel,
 };

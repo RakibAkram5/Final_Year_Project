@@ -30,6 +30,21 @@ describe('AI text pipelines', () => {
   const hf = () => require('../src/services/hfClient');
 
   describe('provider layer', () => {
+    it('maps a timeout to AI_TIMEOUT with a friendly message (AUD-1)', async () => {
+      process.env.HF_TIMEOUT_MS = '20'; process.env.HF_RETRIES = '0';
+      global.fetch = jest.fn((url, { signal }) => new Promise((resolve, reject) => {
+        signal.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')));
+      }));
+      await expect(hf().chat([{ role: 'user', content: 'hi' }]))
+        .rejects.toMatchObject({ code: 'AI_TIMEOUT', status: 504, message: 'Request timed out, please try again.' });
+    });
+
+    it('maps HTTP 413 to DOCUMENT_TOO_LARGE without retrying (AUD-2)', async () => {
+      global.fetch = jest.fn(async () => fail(413));
+      await expect(hf().chat([{ role: 'user', content: 'hi' }])).rejects.toMatchObject({ code: 'DOCUMENT_TOO_LARGE', status: 413 });
+      expect(global.fetch).toHaveBeenCalledTimes(1);
+    });
+
     it('uses served default models and sends the token only as a bearer header', async () => {
       global.fetch = jest.fn(async () => chatReply('hello'));
       expect(await hf().chat([{ role: 'user', content: 'hi' }])).toBe('hello');

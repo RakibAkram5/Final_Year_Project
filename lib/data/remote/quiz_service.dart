@@ -2,6 +2,7 @@ import '../models/quiz_model.dart';
 import '../models/quiz_submission_model.dart';
 import '../models/test_mark_model.dart';
 import '../exam/curriculum_bank.dart';
+import 'ai_text_service.dart';
 import 'api_client.dart';
 import 'live_query.dart';
 
@@ -111,7 +112,9 @@ class QuizService {
         return const AiPaperItems.failed(
             'AI_NOT_CONFIGURED', 'AI generation is not enabled on the server.');
       }
-      return AiPaperItems.failed(e.code ?? 'AI_ERROR', e.message);
+      final code = e.code ?? (e.statusCode == null ? 'NETWORK' : 'AI_ERROR');
+      return AiPaperItems.failed(
+          code, AiTextService.friendlyError(code, e.message));
     } catch (_) {
       return const AiPaperItems.failed('NETWORK',
           'Could not reach the AI service. Check the connection and try again.');

@@ -209,7 +209,7 @@ class _ExamPaperGeneratorScreenState extends State<ExamPaperGeneratorScreen> {
               ai.notConfigured
                   ? 'AI generation is not enabled on the server. Turn off '
                       '"Use AI generation" to use the offline generator.'
-                  : '${ai.message ?? 'AI generation failed.'} Please try again.',
+                  : (ai.message ?? 'AI generation failed. Please try again.'),
               error: true);
           return;
         }
