@@ -1,5 +1,30 @@
 # Changelog — TaleemPlus
 
+## [Unreleased]
+
+### Security
+* Backend dependencies patched: `zod` 3 → 4.6.7 (high), `@vercel/blob` 2.9.0 with `@vercel/oidc` overridden to ^4.0.6 (high chain), `cross-spawn` overridden to ^7.1.1 (critical), `uuid` overridden to ^11.1.1 for `exceljs` (moderate). `npm audit --omit=dev`: 12 → 5 advisories, 0 critical and 0 high.
+* Accepted residual: one moderate `glob` advisory (absolute `ignore` bypass) reached only through `exceljs` → `archiver` 5. `exceljs` only appends in-memory buffers and never calls archiver's glob/directory APIs. `archiver` 8 (the only patched version) is ESM-only and cannot be `require()`d by `exceljs` under Jest.
+* Dev-only: 20 moderate advisories from Jest's `glob`. npm's only offer is a downgrade to Jest 25, which was not taken; Jest is not part of the deployed API.
+
+## [1.3.0] — 2026-12-06
+
+### Added
+* Cross-platform `DocumentTextExtractor` (images via ML Kit/Tesseract.js, PDF via rasterise + OCR, DOCX, TXT).
+* Backend `/api/v2/ai/status|summarize|grade` and Hugging Face support in `/quizzes/ai-generate` (`HF_API_TOKEN`, server-side only; returns 501 until configured).
+* Admin AI Insights redesign: `/admin/ml/insights*` (dashboard, paginated student risk list, student details, database-computed Q&A) and new Flutter screens.
+* Exam generator: PDF/DOCX/image source upload, editing of generated questions, Urdu PDF font (Noto Naskh Arabic, SIL OFL) and RTL layout.
+* Smart Grader: semantic grading against the answer key (when enabled), review flags, per-score approval and a publish confirmation.
+* Summarizer: PDF/DOCX/image input, English/Urdu OCR choice, key points and revision questions.
+* ML training metadata: Brier score, holdout sizes, base rate, demo-data share. Insights label seeded demo students.
+* Roll-number marks entry and demo-record labels (1.2.1).
+
+### Fixed
+* Web: Smart Grader, Summarizer and generator scan no longer call mobile-only ML Kit / `dart:io`.
+* Fee-risk inference features now match training (calendar-day lateness, no current-bill fine, open bills only). Row-share chronological split; no fine leakage in training features; writable Hugging Face cache on serverless (1.2.1).
+* Summarizer copy button now copies; the Grader's save-error message no longer mentions Firebase.
+* Test fixtures: billing periods re-anchored to the current month.
+
 ## [1.2.0] — 2026-11-13
 
 ### Added
