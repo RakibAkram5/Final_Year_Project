@@ -8,24 +8,7 @@ const { isValidDateOnly } = require('../utils/validation');
 // Real calendar dates only: `2026-13-01` and `2026-02-30` must be rejected,
 // not silently produce an empty analytics window.
 const DATE = { test: (value) => isValidDateOnly(String(value)) };
-const MAX_BATCH = 2000;
-
-/** One batch request per model: the ML service scores all rows in one call. */
-async function predictBatch(rows, model, academyId) {
-  if (!rows.length) return { version: null, metrics: null, results: [] };
-  const results = [];
-  let meta = null;
-  for (let index = 0; index < rows.length; index += MAX_BATCH) {
-    const slice = rows.slice(index, index + MAX_BATCH);
-    const response = await mlClient.request(`/predict/${model}/batch`, {
-      method: 'POST', academyId, body: { rows: slice.map((row) => row.features || row) },
-    });
-    meta = meta || response;
-    results.push(...(response.results || []));
-  }
-  return { version: meta?.version || null, metrics: meta?.metrics || null, trained_at: meta?.trained_at || null,
-    records: meta?.records || null, results };
-}
+const { predictBatch } = mlClient;
 
 const activeStudentsWhere = (academyId) => ({ academyId, role: 'STUDENT', accountStatus: 'ACTIVE' });
 
@@ -35,7 +18,7 @@ const loadFeeInputs = async (academyId, studentIds, now) => {
   const [challans, attendance] = await Promise.all([
     prisma.feeChallan.findMany({
       where: { academyId, studentId: { in: studentIds }, issueDate: { lt: now } },
-      select: { studentId: true, issueDate: true, dueDate: true, paidAt: true, status: true, totalAmount: true },
+      select: { studentId: true, issueDate: true, dueDate: true, paidAt: true, status: true, totalAmount: true, fine: true },
     }),
     prisma.attendanceRecord.findMany({
       where: { academyId, studentId: { in: studentIds }, logDate: { gte: since, lt: today }, recordedAt: { lt: now } },
@@ -53,7 +36,8 @@ const predictFee = async (req, res, next) => {
     if (!ids.length) return res.json({ success: true, data: { status: 'NO_DATA', scored: 0 } });
     const { challans, attendance } = await loadFeeInputs(req.academyId, ids, now);
     const features = buildFeeFeatures(ids, challans, attendance, now);
-    const batch = await predictBatch([...features.values()], 'fee-risk', req.academyId);
+    // Only open bills match the training distribution (see buildFeeFeatures).
+    const batch = await predictBatch([...features.values()].filter((row) => row.has_open_bill), 'fee-risk', req.academyId);
     const counts = { 'Low Risk': 0, 'Medium Risk': 0, 'High Risk': 0 };
     let probabilitySum = 0;
     for (const prediction of batch.results) {
@@ -193,7 +177,7 @@ const analyticsDashboard = async (req, res, next) => {
       try {
         const { challans: history, attendance } = await loadFeeInputs(academyId, studentIds, now);
         const features = buildFeeFeatures(studentIds, history, attendance, now);
-        const ids = [...features.keys()];
+        const ids = [...features.keys()].filter((id) => features.get(id).has_open_bill);
         const batch = await predictBatch(ids.map((id) => features.get(id)), 'fee-risk', academyId);
         feeScores = new Map();
         const distribution = { 'Low Risk': 0, 'Medium Risk': 0, 'High Risk': 0 };
