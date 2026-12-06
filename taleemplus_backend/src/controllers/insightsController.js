@@ -42,11 +42,12 @@ async function loadRecords(academyId, now) {
       select: { studentId: true, subject: true, percentage: true, updatedAt: true,
         quiz: { select: { title: true, testDate: true, createdAt: true } },
         class: { select: { id: true, className: true, section: true, program: true, classSectionId: true,
+          primaryTeacher: { select: { fullName: true } },
           classSection: { select: { className: true, program: true, section: true } } } } },
     }),
     prisma.feeChallan.findMany({
       where: { academyId, student },
-      select: { id: true, studentId: true, billingPeriod: true, issueDate: true, dueDate: true, paidAt: true,
+      select: { id: true, challanNumber: true, studentId: true, billingPeriod: true, issueDate: true, dueDate: true, paidAt: true,
         status: true, totalAmount: true, fine: true, classLabel: true },
     }),
     prisma.attendanceRecord.findMany({
@@ -70,6 +71,7 @@ async function loadRecords(academyId, now) {
       classKey: m.class?.classSectionId || m.class?.id || 'unassigned',
       // Label by the class section when linked, so the class chart matches the section filter.
       sectionId: m.class?.classSectionId || null, classLabel: sectionLabel(m.class?.classSection || m.class),
+      teacher: m.class?.primaryTeacher?.fullName || null,
     })),
     challans: challans.map((c) => ({ ...c, totalAmount: Number(c.totalAmount), fine: Number(c.fine || 0) })),
     attendance,
@@ -251,7 +253,8 @@ function focusFacts(rec, member, data, parents) {
       .map((c) => ({ ...c, state: challanStatus(c, data.now) }))
       .filter((c) => c.state !== 'PAID')
       .sort((a, b) => new Date(a.dueDate) - new Date(b.dueDate))
-      .map((c) => ({ period: c.billingPeriod, label: insights.monthLabel(c.billingPeriod || monthKey(c.dueDate)),
+      .map((c) => ({ number: c.challanNumber || null, period: c.billingPeriod,
+        label: insights.monthLabel(c.billingPeriod || monthKey(c.dueDate)),
         amount: round(c.totalAmount, 2), dueDate: c.dueDate, status: c.state }));
     focus.parents = parents.get(p.studentId) || [];
     if (rec.id === 'fee_risk') focus.fee_risk = p.fee_risk;
@@ -264,6 +267,11 @@ function focusFacts(rec, member, data, parents) {
   } else if (rec.subject) {
     focus.subject = p.subjects.find((s) => s.subject === rec.subject) || null;
     focus.recent_marks = recentMarks(rec.subject);
+    // The subject teacher(s) of the classes the student was assessed in.
+    focus.teachers = [...new Set(data.records.marks
+      .filter((m) => m.studentId === p.studentId && m.subject === rec.subject && m.teacher)
+      .map((m) => m.teacher))];
+    focus.class_label = p.classLabel;
   }
   return focus;
 }

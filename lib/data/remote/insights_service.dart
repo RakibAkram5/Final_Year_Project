@@ -471,6 +471,7 @@ class RecommendationFocus {
   final List<MarkDecline> declines;
   final List<RecentMark> recentMarks;
   final ForecastFocus? forecast;
+  final List<String> teachers; // subject teacher(s), subject actions only
 
   const RecommendationFocus({
     this.reason = '',
@@ -486,6 +487,7 @@ class RecommendationFocus {
     this.declines = const [],
     this.recentMarks = const [],
     this.forecast,
+    this.teachers = const [],
   });
 
   factory RecommendationFocus.fromJson(Map<String, dynamic> j) {
@@ -520,6 +522,7 @@ class RecommendationFocus {
       forecast: j['forecast'] is Map
           ? ForecastFocus.fromJson(_map(j['forecast']))
           : null,
+      teachers: _list(j['teachers']).map((e) => '$e').toList(),
     );
   }
 }
@@ -561,14 +564,17 @@ class ParentContact {
 
 class OpenChallan {
   final String label, status;
+  final String? number; // challan number
   final double amount;
   final DateTime? dueDate;
-  const OpenChallan(this.label, this.amount, this.dueDate, this.status);
+  const OpenChallan(this.label, this.amount, this.dueDate, this.status,
+      [this.number]);
   factory OpenChallan.fromJson(Map<String, dynamic> j) => OpenChallan(
       _str(j['label'], _str(j['period'])),
       _double(j['amount']) ?? 0,
       ApiClient.parseDate(j['dueDate']),
-      _str(j['status'], 'PENDING'));
+      _str(j['status'], 'PENDING'),
+      j['number']?.toString());
 }
 
 class MarkDecline {
