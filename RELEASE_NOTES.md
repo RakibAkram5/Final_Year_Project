@@ -1,3 +1,26 @@
+# TaleemPlus v1.4.0 — Release notes
+
+**Release date:** 2026-12-06 · **Package ID:** `com.taleemplus.app` · **Version:** 1.4.0 (build 10) · **Production API:** `https://taleemplus.vercel.app/api/v2` · **Web:** https://taleemplus-111.netlify.app
+
+No database migration is required, and existing data is unchanged.
+
+## What's new: real AI in all three tools
+The AI runs on the server only. Chat uses Groq `openai/gpt-oss-120b` (Apache-2.0); the key is a server environment variable and never reaches the app.
+
+- **AI Notes Summarizer:** upload a photo, PDF, DOCX or text file. The text is read and cleaned, then checked for readability. The AI writes a short summary, a detailed summary, important points, exam notes, definitions, dates and important questions, each checked against your document. You can copy it, download it as a PDF or regenerate it. Unreadable pages produce a clear message instead of a made-up summary.
+- **AI Smart Grader:** each answer gets suggested marks, a verdict, the concepts it got right and the ones it missed, the reasons for the marks, feedback and a confidence level. Low-confidence answers must be marked by the teacher, and nothing is published until the teacher approves every score.
+- **AI Test Generator:** builds MCQs (four options, a verified correct answer and an explanation), short questions with answers, and long questions with answers and a marking scheme. Papers come from your uploaded material at the chosen difficulty, and duplicates and off-topic questions are removed.
+- **Recommended Actions:** fee cases show challan numbers, and subject cases show the subject teacher.
+
+## Live verification
+`scripts/ai-live-check.js` against the real API: summarizer ✔, grader on the OS example (2.5/5, partially correct) ✔, irrelevant answer (0/5) ✔, test paper (3 MCQ + 2 short + 1 long, grounded) ✔.
+
+## Known limitations
+- Photo OCR by AI needs Hugging Face credits (`HF_API_TOKEN`). Without them, on-device OCR is used and the app says so.
+- Grader confidence is at most "medium" without the Hugging Face similarity check. The teacher approves every score in either case.
+
+---
+
 # TaleemPlus v1.3.0 — Release notes
 
 **Release date:** 2026-12-06 · **Package ID:** `com.taleemplus.app` · **Version:** 1.3.0 (build 9) · **Production API:** `https://taleemplus.vercel.app/api/v2` · **Web:** https://taleemplus-111.netlify.app
