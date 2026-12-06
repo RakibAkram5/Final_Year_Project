@@ -21,8 +21,8 @@ import '../../../widgets/app_widgets.dart';
 /// Pipeline: answer-sheet upload → text extraction ([DocumentTextExtractor]:
 /// the server's AI vision model, which reads handwriting, or on-device OCR)
 /// → semantic AI evaluation against the expected answer (rubric marks,
-/// concepts found and missing, feedback, cross-checked by meaning similarity
-/// for a confidence level) → teacher review → approval → publish.
+/// concepts found and missing, feedback, and a confidence level that says
+/// whether one AI model or two independent models stand behind it) → teacher review → approval → publish.
 ///
 /// Every score is a suggestion. Medium confidence is highlighted for review;
 /// low confidence (or no AI) requires the teacher to enter the marks; the
@@ -393,8 +393,7 @@ class AiPaperGraderScreenState extends State<AiPaperGraderScreen> {
                       ? Icons.auto_awesome
                       : Icons.text_fields_rounded),
               if (s.isSemantic)
-                _chip('Confidence: ${s.confidence}', confColor,
-                    Icons.speed_rounded),
+                _chip(s.confidenceLabel, confColor, Icons.speed_rounded),
               if (s.verdict != null && _verdictLabel(s.verdict).isNotEmpty)
                 _chip(_verdictLabel(s.verdict), c.textSecondary,
                     Icons.rule_rounded),

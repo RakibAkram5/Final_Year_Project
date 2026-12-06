@@ -84,7 +84,10 @@ class GradeSuggestion {
   final List<String> missingConcepts;
   final List<String> incorrectPoints;
   final String reasoning;
-  final double? similarity;
+
+  /// What the confidence rests on: 'two-models' (a second AI model graded
+  /// independently), 'single-model' (one model, not cross-checked) or 'rule'.
+  final String confidenceBasis;
   final List<String> matchedKeywords;
   final List<String> missingKeywords;
   final String confidence; // high | medium | low
@@ -103,7 +106,7 @@ class GradeSuggestion {
     this.missingConcepts = const [],
     this.incorrectPoints = const [],
     this.reasoning = '',
-    this.similarity,
+    this.confidenceBasis = 'single-model',
     this.matchedKeywords = const [],
     this.missingKeywords = const [],
     required this.confidence,
@@ -117,6 +120,14 @@ class GradeSuggestion {
 
   bool get isSemantic => method == 'semantic';
 
+  /// Honest label for the confidence chip, e.g.
+  /// "Confidence: medium · single AI model, not cross-checked".
+  String get confidenceLabel => switch (confidenceBasis) {
+        'two-models' => 'Confidence: $confidence · two AI models agree',
+        'rule' => 'Confidence: $confidence',
+        _ => 'Confidence: $confidence · single AI model, not cross-checked',
+      };
+
   factory GradeSuggestion.fromJson(Map res, double maxMarks) => GradeSuggestion(
         suggestedMarks: (res['suggested_marks'] as num?)?.toDouble() ?? 0,
         maxMarks: (res['max_marks'] as num?)?.toDouble() ?? maxMarks,
@@ -125,7 +136,7 @@ class GradeSuggestion {
         missingConcepts: _strings(res['missing_concepts']),
         incorrectPoints: _strings(res['incorrect_points']),
         reasoning: (res['reasoning'] ?? '').toString(),
-        similarity: (res['similarity'] as num?)?.toDouble(),
+        confidenceBasis: (res['confidence_basis'] ?? 'single-model').toString(),
         matchedKeywords: _strings(res['matched_keywords']),
         missingKeywords: _strings(res['missing_keywords']),
         confidence: (res['confidence'] ?? 'low').toString(),
@@ -146,7 +157,7 @@ class GradeSuggestion {
       missingConcepts: missingConcepts,
       incorrectPoints: incorrectPoints,
       reasoning: reasoning,
-      similarity: similarity,
+      confidenceBasis: confidenceBasis,
       matchedKeywords: matchedKeywords,
       missingKeywords: missingKeywords,
       confidence: confidence,

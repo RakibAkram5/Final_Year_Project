@@ -126,7 +126,7 @@ describe('aiQuestionService', () => {
       + 'surfaces in contact. Inertia is the tendency of a body to resist a change in its state of motion. '.repeat(2);
 
     it('generates each section in parallel, grounded in the source, and reports what was produced', async () => {
-      process.env.HF_API_TOKEN = 'hf_test';
+      process.env.AI_API_KEY = 'gsk_test';
       global.fetch = jest.fn(async (url, o) => {
         const prompt = JSON.parse(o.body).messages[1].content;
         if (prompt.includes('multiple-choice')) {
@@ -155,7 +155,7 @@ describe('aiQuestionService', () => {
     });
 
     it('asks once more for missing questions without repeating existing ones', async () => {
-      process.env.HF_API_TOKEN = 'hf_test';
+      process.env.AI_API_KEY = 'gsk_test';
       const replies = [
         { items: [{ type: 'short', text: 'Define inertia.', answer: 'Inertia is the tendency of a body to resist a change in its state of motion.' }] },
         { items: [{ type: 'short', text: 'State the unit of force.', answer: 'The unit of force is the newton.' }] },
@@ -168,7 +168,7 @@ describe('aiQuestionService', () => {
     });
 
     it('fails with the provider error when every section fails', async () => {
-      process.env.HF_API_TOKEN = 'hf_test';
+      process.env.AI_API_KEY = 'gsk_test';
       global.fetch = jest.fn(async () => ({ ok: false, status: 402, json: async () => ({}), headers: { get: () => null } }));
       await expect(load().generateItems({ subject: 'Physics', mcqCount: 2, shortCount: 0, longCount: 0 }))
         .rejects.toMatchObject({ code: 'AI_QUOTA' });

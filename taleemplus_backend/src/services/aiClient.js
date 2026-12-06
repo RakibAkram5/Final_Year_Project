@@ -13,7 +13,12 @@
  *                   OpenAI-compatible endpoint). Long context. Used for requests too
  *                   big for Groq, and as the fallback when Groq is rate-limited, too
  *                   large, timed out or unavailable.
- *   3. Hugging Face HF_API_TOKEN (chat only when neither key above is set).
+ *
+ * Vision (OCR of photos and scanned pages) uses Gemini image input
+ * (GEMINI_VISION_MODEL, default GEMINI_MODEL). Without Gemini, the app reads
+ * images on the device (ML Kit / Tesseract.js) and says so.
+ *
+ * Hugging Face is not used: its Inference Providers need paid credits.
  *
  * When no provider is set, `isConfigured()` is false. The routes then answer
  * 501 AI_NOT_CONFIGURED and the app shows a clearly labelled offline result.
@@ -24,12 +29,8 @@
  */
 
 const env = (name, fallback = '') => (process.env[name] || '').trim() || fallback;
-const hfToken = () => env('HF_API_TOKEN');
-const hfBase = () => env('HF_BASE_URL', 'https://router.huggingface.co').replace(/\/+$/, '');
-const visionModel = () => env('HF_VISION_MODEL', 'Qwen/Qwen3-VL-30B-A3B-Instruct');
-const embedModel = () => env('HF_EMBED_MODEL', 'sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2');
-const timeoutMs = () => Number(env('AI_TIMEOUT_MS', env('HF_TIMEOUT_MS', '60000')));
-const retries = () => Math.max(0, Number(env('AI_RETRIES', env('HF_RETRIES', '1'))));
+const timeoutMs = () => Number(env('AI_TIMEOUT_MS', '60000'));
+const retries = () => Math.max(0, Number(env('AI_RETRIES', '1')));
 
 /** Chat providers. `maxRequestTokens` is the largest request (prompt + output) the provider accepts. */
 const PROVIDERS = [
@@ -47,28 +48,18 @@ const PROVIDERS = [
     model: () => env('GEMINI_MODEL', 'gemini-flash-lite-latest'),
     maxRequestTokens: () => Number(env('GEMINI_MAX_REQUEST_TOKENS', '250000')),
   },
-  {
-    name: 'huggingface',
-    key: hfToken,
-    base: () => `${hfBase()}/v1`,
-    model: () => env('HF_CHAT_MODEL', 'Qwen/Qwen3-30B-A3B-Instruct-2507'),
-    maxRequestTokens: () => 120000,
-    onlyAlone: true, // used only when no other chat provider is configured
-  },
 ];
 
 /** The configured chat providers, in routing order. */
-function chatProviders() {
-  const configured = PROVIDERS.filter((p) => p.key());
-  const main = configured.filter((p) => !p.onlyAlone);
-  return main.length ? main : configured;
-}
+const chatProviders = () => PROVIDERS.filter((p) => p.key());
 const providerByName = (name) => chatProviders().find((p) => p.name === name) || null;
+const geminiProvider = () => PROVIDERS.find((p) => p.name === 'gemini');
 
 /** Chat (summaries, questions, grading) is available. */
 const isConfigured = () => chatProviders().length > 0;
-/** Embeddings and vision need Hugging Face itself. */
-const hasHuggingFace = () => Boolean(hfToken());
+/** Image input (OCR of photos and scans) needs Gemini. */
+const hasVision = () => Boolean(geminiProvider().key());
+const visionModel = () => (hasVision() ? env('GEMINI_VISION_MODEL', geminiProvider().model()) : null);
 const provider = () => chatProviders()[0]?.name || null;
 const chatModel = () => chatProviders()[0]?.model() || null;
 /** The largest request any configured provider accepts. */
@@ -293,33 +284,22 @@ async function chatJson(messages, validate, options = {}) {
   return parsed;
 }
 
-/** Text in an image (data URL), transcribed by the vision model. */
+/** Text in an image (data URL), transcribed by Gemini's image input. */
 async function vision(imageDataUrl, prompt, { maxTokens = 3000, deadline } = {}) {
-  if (!hasHuggingFace()) throw aiError('AI text recognition is not enabled on this server.', 501, 'AI_NOT_CONFIGURED');
-  const data = await post(`${hfBase()}/v1/chat/completions`, {
+  if (!hasVision()) throw aiError('AI text recognition is not enabled on this server.', 501, 'AI_NOT_CONFIGURED');
+  const p = geminiProvider();
+  const data = await post(`${p.base().replace(/\/+$/, '')}/chat/completions`, {
     model: visionModel(),
     temperature: 0,
     max_tokens: maxTokens,
     messages: [{ role: 'user', content: [
-      { type: 'image_url', image_url: { url: imageDataUrl } },
       { type: 'text', text: prompt },
+      { type: 'image_url', image_url: { url: imageDataUrl } },
     ] }],
-  }, { auth: hfToken(), deadline: deadline || Date.now() + 55000 });
+  }, { auth: p.key(), deadline: deadline || Date.now() + 55000, onHeaders: (h) => recordRate(p.name, h) });
   const content = stripThinking(data?.choices?.[0]?.message?.content);
   if (!content) throw aiError('The AI returned no text for this image.', 502, 'AI_EMPTY');
   return content;
-}
-
-/** Cosine similarities between `source` and each of `sentences` (sentence-similarity pipeline). */
-async function similarity(source, sentences, { deadline } = {}) {
-  if (!hasHuggingFace()) throw aiError('Semantic similarity is not enabled on this server.', 501, 'AI_NOT_CONFIGURED');
-  const data = await post(`${hfBase()}/hf-inference/models/${embedModel()}`, {
-    inputs: { source_sentence: source, sentences },
-  }, { auth: hfToken(), deadline: deadline || Date.now() + 55000 });
-  if (!Array.isArray(data) || data.length !== sentences.length || data.some((v) => typeof v !== 'number')) {
-    throw aiError('The AI returned an unexpected similarity result.', 502, 'AI_INVALID');
-  }
-  return data.map((v) => Math.max(0, Math.min(1, v)));
 }
 
 /** Which models serve which capability (no secrets), for /ai/status and reports. */
@@ -330,15 +310,14 @@ const describe = () => {
     providers: list.map((p) => ({ name: p.name, model: p.model() })),
     chat_model: list[0]?.model() || null,
     fallback_model: list[1]?.model() || null,
-    vision_model: hasHuggingFace() ? visionModel() : null,
-    embedding_model: hasHuggingFace() ? embedModel() : null,
+    vision_model: visionModel(),
   };
 };
 
 module.exports = {
-  isConfigured, hasHuggingFace, provider, describe, aiError, timeoutError, tooLargeError,
+  isConfigured, hasVision, provider, describe, aiError, timeoutError, tooLargeError,
   TIMEOUT_MESSAGE, TOO_LARGE_MESSAGE,
-  chat, chatJson, vision, similarity, parseJsonObject, estimateTokens, maxRequestTokens, providerByName,
+  chat, chatJson, vision, parseJsonObject, estimateTokens, maxRequestTokens, providerByName, chatProviders,
   parseDuration, _rateState: rateState,
-  chatModel, visionModel, embedModel,
+  chatModel, visionModel,
 };

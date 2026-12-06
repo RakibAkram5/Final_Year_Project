@@ -30,8 +30,9 @@ const sendAiError = (res, next, err) => {
 const status = (req, res) => res.json({ success: true, data: {
   summarize: hf.isConfigured(),
   grade: hf.isConfigured(),
-  semantic_similarity: hf.hasHuggingFace(),
-  ocr: hf.hasHuggingFace(),
+  semantic_similarity: false, // removed (needed paid Hugging Face credits); kept for older apps
+  grade_cross_check: String(process.env.AI_GRADE_CROSSCHECK || '').toLowerCase() === 'on' && hf.chatProviders().length > 1,
+  ocr: hf.hasVision(),
   generate: aiQuestionService.isConfigured(),
   max_document_chars: hf.isConfigured() ? aiText.maxDocumentChars() : null,
   ...hf.describe(),
@@ -45,7 +46,7 @@ const ocrBody = z.object({
 
 const ocr = async (req, res, next) => {
   try {
-    if (!hf.hasHuggingFace()) return notConfigured(res, 'AI text recognition');
+    if (!hf.hasVision()) return notConfigured(res, 'AI text recognition');
     const body = ocrBody.safeParse(req.body || {});
     if (!body.success) return res.status(400).json({ success: false, message: body.error.issues[0].message });
     return res.json({ success: true, data: await aiText.ocrImage(body.data.image) });

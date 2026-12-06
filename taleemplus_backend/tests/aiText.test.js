@@ -11,14 +11,15 @@ const jwt = require('jsonwebtoken');
 const ok = (body) => ({ ok: true, status: 200, json: async () => body, headers: { get: () => null } });
 const fail = (status, retryAfter = null) => ({ ok: false, status, json: async () => ({}), headers: { get: () => retryAfter } });
 const chatReply = (content) => ok({ choices: [{ message: { content } }] });
+const isGemini = (url) => url.startsWith('https://generativelanguage.googleapis.com/');
 
 describe('AI text pipelines', () => {
   const originalFetch = global.fetch;
   const originalEnv = { ...process.env };
   beforeEach(() => {
     delete process.env.AI_API_KEY; delete process.env.AI_GATEWAY_API_KEY; delete process.env.GEMINI_API_KEY;
-    process.env.HF_API_TOKEN = 'hf_test';
-    process.env.HF_RETRIES = '1';
+    process.env.AI_API_KEY = 'gsk_test';
+    process.env.AI_RETRIES = '1';
   });
   afterEach(() => {
     global.fetch = originalFetch;
@@ -31,7 +32,7 @@ describe('AI text pipelines', () => {
 
   describe('provider layer', () => {
     it('maps a timeout to AI_TIMEOUT with a friendly message (AUD-1)', async () => {
-      process.env.HF_TIMEOUT_MS = '20'; process.env.HF_RETRIES = '0';
+      process.env.AI_TIMEOUT_MS = '20'; process.env.AI_RETRIES = '0';
       global.fetch = jest.fn((url, { signal }) => new Promise((resolve, reject) => {
         signal.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')));
       }));
@@ -49,10 +50,12 @@ describe('AI text pipelines', () => {
       global.fetch = jest.fn(async () => chatReply('hello'));
       expect(await hf().chat([{ role: 'user', content: 'hi' }])).toBe('hello');
       const [url, options] = global.fetch.mock.calls[0];
-      expect(url).toBe('https://router.huggingface.co/v1/chat/completions');
-      expect(options.headers.Authorization).toBe('Bearer hf_test');
-      expect(JSON.parse(options.body).model).toBe('Qwen/Qwen3-30B-A3B-Instruct-2507');
-      expect(hf().describe()).toMatchObject({ provider: 'huggingface', vision_model: 'Qwen/Qwen3-VL-30B-A3B-Instruct' });
+      expect(url).toBe('https://api.groq.com/openai/v1/chat/completions');
+      expect(options.headers.Authorization).toBe('Bearer gsk_test');
+      expect(JSON.parse(options.body).model).toBe('openai/gpt-oss-120b');
+      // No Hugging Face anywhere; without Gemini there is no server-side vision.
+      expect(hf().describe()).toMatchObject({ provider: 'groq', vision_model: null });
+      expect(hf().hasVision()).toBe(false);
     });
 
     it('retries a rate-limited or overloaded request, then succeeds', async () => {
@@ -68,7 +71,6 @@ describe('AI text pipelines', () => {
         process.env.GEMINI_API_KEY = 'gem_test';
         process.env.GEMINI_MODEL = 'gemini-test-flash';
       });
-      const isGemini = (url) => url.startsWith('https://generativelanguage.googleapis.com/');
 
       it('uses Groq first, with its own key, model and low reasoning effort', async () => {
         global.fetch = jest.fn(async () => chatReply('hi'));
@@ -180,12 +182,17 @@ describe('AI text pipelines', () => {
 
   describe('OCR', () => {
     it('returns the cleaned transcription and reports blank images as unreadable', async () => {
+      process.env.GEMINI_API_KEY = 'gem_test'; process.env.GEMINI_MODEL = 'gemini-test-flash';
       global.fetch = jest.fn(async () => chatReply('Annual Calendar 2026\nMid-term exams: 2 March 2026\nResult day: 30 March 2026'));
       const r = await load().ocrImage('data:image/png;base64,AAAA');
-      expect(r).toMatchObject({ readable: true, model: 'Qwen/Qwen3-VL-30B-A3B-Instruct' });
+      expect(r).toMatchObject({ readable: true, model: 'gemini-test-flash' });
       expect(r.text).toContain('Mid-term exams: 2 March 2026');
-      const body = JSON.parse(global.fetch.mock.calls[0][1].body);
-      expect(body.messages[0].content[0]).toEqual({ type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } });
+      const [url, options] = global.fetch.mock.calls[0];
+      expect(url).toBe('https://generativelanguage.googleapis.com/v1beta/openai/chat/completions');
+      expect(options.headers.Authorization).toBe('Bearer gem_test');
+      const body = JSON.parse(options.body);
+      expect(body.model).toBe('gemini-test-flash');
+      expect(body.messages[0].content[1]).toEqual({ type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } });
       global.fetch = jest.fn(async () => chatReply('NO_READABLE_TEXT'));
       expect(await load().ocrImage('data:image/png;base64,AAAA')).toMatchObject({ text: '', readable: false });
     });
@@ -297,19 +304,32 @@ describe('AI text pipelines', () => {
     const input = { question: 'Explain the importance of operating systems.',
       answerKey: 'An operating system manages computer hardware and software resources.',
       keywords: ['hardware', 'software', 'resources'], maxMarks: 2 };
-    const mock = (evaluation, similarity) => {
-      global.fetch = jest.fn(async (url) => (url.includes('/hf-inference/models/')
-        ? (similarity === null ? fail(500) : ok([similarity]))
+    // Groq answers with `evaluation`; Gemini (the optional cross-check) with `second`.
+    const mock = (evaluation, second) => {
+      global.fetch = jest.fn(async (url) => (isGemini(url)
+        ? (second === null ? fail(500) : chatReply(JSON.stringify(second)))
         : chatReply(JSON.stringify(evaluation))));
     };
+    const crossCheckOn = () => { process.env.GEMINI_API_KEY = 'gem_test'; process.env.AI_GRADE_CROSSCHECK = 'on'; };
     const full = { awarded_marks: 2, verdict: 'correct', correct_concepts: ['manages hardware', 'manages software/programs'],
       missing_concepts: [], incorrect_points: [], reasoning: 'Same idea in different words.', feedback: 'Good answer.' };
 
-    it('gives full marks to the same concept in different words (OS example)', async () => {
-      mock(full, 0.78);
+    it('labels a single-model grade honestly: medium confidence, teacher review', async () => {
+      mock(full);
       const r = await load().gradeAnswer({ ...input, studentAnswer: 'The OS controls the computer\'s hardware and manages its programs.' });
-      expect(r).toMatchObject({ suggested_marks: 2, verdict: 'correct', confidence: 'high', needs_review: false,
-        manual_required: false, method: 'semantic', similarity: 0.78 });
+      expect(r).toMatchObject({ suggested_marks: 2, verdict: 'correct', confidence: 'medium', confidence_basis: 'single-model',
+        needs_review: true, manual_required: false, cross_check: null });
+      expect(r.review_reasons.join(' ')).toContain('one AI model');
+      expect(global.fetch).toHaveBeenCalledTimes(1);
+      expect(global.fetch.mock.calls.some(([u]) => u.includes('huggingface'))).toBe(false);
+    });
+
+    it('gives full marks to the same concept in different words (OS example), confirmed by a second model', async () => {
+      crossCheckOn();
+      mock(full, { ...full, awarded_marks: 2 });
+      const r = await load().gradeAnswer({ ...input, studentAnswer: 'The OS controls the computer\'s hardware and manages its programs.' });
+      expect(r).toMatchObject({ suggested_marks: 2, verdict: 'correct', confidence: 'high', confidence_basis: 'two-models', needs_review: false,
+        manual_required: false, method: 'semantic', cross_check: { provider: 'gemini', marks: 2 } });
       expect(r.correct_concepts).toHaveLength(2);
       // Keyword coverage is shown but does not decide the marks (only "hardware" literally matches).
       expect(r.matched_keywords).toEqual(['hardware']);
@@ -324,20 +344,22 @@ describe('AI text pipelines', () => {
       expect(r.missing_concepts).toEqual(['software resources']);
     });
 
-    it('requires manual grading when the evaluation and the similarity check disagree', async () => {
-      mock(full, 0.2);
+    it('requires manual grading when the two models disagree', async () => {
+      crossCheckOn();
+      mock(full, { ...full, awarded_marks: 0, verdict: 'incorrect' });
       const r = await load().gradeAnswer({ ...input, studentAnswer: 'Windows is a popular product made by a large company in America.' });
       expect(r).toMatchObject({ confidence: 'low', manual_required: true, needs_review: true });
     });
 
-    it('still grades with medium confidence when the similarity check is down', async () => {
+    it('still grades with medium confidence when the cross-check is down', async () => {
+      crossCheckOn();
       mock(full, null);
       const r = await load().gradeAnswer({ ...input, studentAnswer: 'The OS controls the computer\'s hardware and manages its programs.' });
-      expect(r).toMatchObject({ suggested_marks: 2, similarity: null, confidence: 'medium', needs_review: true });
+      expect(r).toMatchObject({ suggested_marks: 2, cross_check: null, confidence: 'medium', confidence_basis: 'single-model', needs_review: true });
     });
 
     it('rejects marks above the maximum instead of clamping a bad reply', async () => {
-      global.fetch = jest.fn(async (url) => (url.includes('/hf-inference/') ? ok([0.8]) : chatReply(JSON.stringify({ ...full, awarded_marks: 7 }))));
+      global.fetch = jest.fn(async (url) => (isGemini(url) ? fail(500) : chatReply(JSON.stringify({ ...full, awarded_marks: 7 }))));
       await expect(load().gradeAnswer({ ...input, studentAnswer: 'The OS controls the computer hardware and programs.' }))
         .rejects.toMatchObject({ code: 'AI_INVALID' });
     });
@@ -361,7 +383,7 @@ describe('AI text pipelines', () => {
     };
 
     it('requires login, restricts grading to staff and returns 501 without a token', async () => {
-      delete process.env.HF_API_TOKEN;
+      delete process.env.AI_API_KEY;
       const app = appWith();
       expect((await request(app).post('/api/v2/ai/summarize').send({ text: 'x' })).statusCode).toBe(401);
       const status = await request(app).get('/api/v2/ai/status').set('Authorization', `Bearer ${token('STUDENT')}`);
@@ -379,6 +401,7 @@ describe('AI text pipelines', () => {
     it('validates input, passes AI error codes through and never echoes the token', async () => {
       const app = appWith();
       const auth = { Authorization: `Bearer ${token('TEACHER')}` };
+      process.env.GEMINI_API_KEY = 'gem_test'; // OCR needs Gemini image input
       expect((await request(app).post('/api/v2/ai/summarize').set(auth).send({ text: 'short' })).statusCode).toBe(400);
       expect((await request(app).post('/api/v2/ai/grade').set(auth).send({ maxMarks: 5, studentAnswer: 'a' })).statusCode).toBe(400);
       expect((await request(app).post('/api/v2/ai/ocr').set(auth).send({ image: 'http://evil/x.png' })).statusCode).toBe(400);
@@ -389,8 +412,8 @@ describe('AI text pipelines', () => {
         + 'Roots absorb water and minerals from the soil for the whole plant.';
       const r = await request(app).post('/api/v2/ai/summarize').set(auth).send({ text: notes, fileName: 'plants.png' });
       expect(r.statusCode).toBe(200);
-      expect(r.body.data).toMatchObject({ short_summary: 'Plants make food in their leaves.', provider: 'huggingface' });
-      expect(JSON.stringify(r.body)).not.toContain('hf_test');
+      expect(r.body.data).toMatchObject({ short_summary: 'Plants make food in their leaves.', provider: 'groq' });
+      expect(JSON.stringify(r.body)).not.toContain('gsk_test');
 
       const unreadable = await request(app).post('/api/v2/ai/summarize').set(auth).send({ text: 'xq zzk ### 0O0 l1l ||| ~~~ ._. qq ### ~~ zz' });
       expect(unreadable.statusCode).toBe(422);

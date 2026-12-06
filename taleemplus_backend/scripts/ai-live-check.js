@@ -4,7 +4,7 @@
  *
  *   node scripts/ai-live-check.js [path/to/page.png|.jpg]
  *
- * Reads HF_API_TOKEN (and optional HF_* overrides) from the environment or
+ * Reads AI_API_KEY (Groq) and GEMINI_API_KEY (and AI_*/GEMINI_* settings) from the environment or
  * from ../.env.local / .env.local. The token is never printed. Exits non-zero
  * if any check fails, so a passing run is real evidence that the AI works.
  */
@@ -50,7 +50,7 @@ const assert = (cond, msg) => { if (!cond) throw new Error(msg); };
 
 (async () => {
   if (!hf.isConfigured()) {
-    console.log('HF_API_TOKEN is not set (env or .env.local). Nothing was tested.');
+    console.log('No AI provider key is set (AI_API_KEY / GEMINI_API_KEY in env or .env.local). Nothing was tested.');
     process.exit(2);
   }
   console.log('Models:', JSON.stringify(hf.describe()));
