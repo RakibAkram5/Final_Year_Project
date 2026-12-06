@@ -1,3 +1,80 @@
+# TaleemPlus v1.3.0 — Release notes
+
+**Release date:** 2026-12-06 · **Package ID:** `com.taleemplus.app` · **Version:** 1.3.0 (build 9) · **Production API:** `https://taleemplus.vercel.app/api/v2` · **Web:** https://taleemplus-111.netlify.app
+
+Everything since v1.2.0 (including the unreleased 1.2.1 work). No database migration is required, and existing data is unchanged.
+
+## What's new
+
+### AI tools now work in the web app
+The AI Smart Grader, the AI Notes Summarizer and the Exam Generator's "scan" called the mobile-only ML Kit, so they failed in the browser. All three now use one cross-platform document reader:
+- **images:** ML Kit on Android, Tesseract.js on the web (the web version also reads Urdu);
+- **PDF:** pages are rendered and then read with OCR;
+- **DOCX:** text is read directly.
+
+### AI Smart Grader
+- Answer sheets can come from the camera, an image, a PDF or a DOCX.
+- Each answer is compared with the teacher's **answer key** and gets a suggested mark and feedback.
+- Uncertain answers are **flagged for review**.
+- **Every score needs the teacher's approval**, and a confirmation step comes before marks are published to students and parents.
+
+### AI Notes Summarizer
+- Accepts images, PDF and DOCX, with English or Urdu text recognition.
+- Produces a **summary, key points and revision questions** taken only from your notes.
+- The copy button now actually copies.
+
+### AI Exam Paper Generator
+- Upload **PDF, DOCX or images** as source material on any platform.
+- **Edit** generated questions (text, options, answer key) before preview, print, download or save.
+- **Urdu papers** now render with an Urdu font (Noto Naskh Arabic, SIL OFL) and right-to-left layout.
+
+### Admin AI Insights (redesigned)
+- Charts built from real records: performance bands, student risk, monthly progress, previous vs latest assessment, class and subject strength, and fee collection (PKR).
+- Recommended actions that name the students they're based on.
+- An "Ask about your academy" assistant whose answers are calculated from the database.
+- A searchable student-risk list and a per-student detail view.
+- Technical ML metrics (ROC-AUC, F1, MAE, model versions and so on) are no longer shown to admins. Reliability is described in plain language instead.
+- **Seeded demo students are labelled**, and the screen says how much of the data is demo.
+
+### ML pipeline fixes
+- **Fee-risk scoring now matches training:**
+  - lateness is counted in calendar days;
+  - the current bill's fine is no longer included (it leaked the answer);
+  - only students with an open bill are scored.
+- Chronological validation splits by share of rows, not by number of dates.
+- Model artifacts persist on serverless hosting: a writable Hugging Face cache means models survive redeploys.
+- Training now records a Brier score, holdout sizes, the base rate and the share of demo data (these appear after the next retrain).
+
+### Teachers and admins
+- Roll-number based marks entry.
+- Demo-record labels in user management.
+
+## AI status — please read
+- Hugging Face-backed summarization, semantic grading and question generation are **built and deployed but switched off**: no Hugging Face token is configured on the server.
+- Until one is approved and configured, the app uses its offline algorithms and labels their results as offline:
+  - summaries use TextRank and quote your notes;
+  - grading uses keyword matching and always asks for review;
+  - questions come from the curriculum bank and your source text.
+- No AI output is shown as AI when it isn't.
+- The fee-risk and performance models were trained on **seeded demo data**. Treat their forecasts as early-warning hints.
+
+## Post-release server update (2026-12-06)
+Backend dependencies were patched after this tag. This is server-side only; no app update is needed.
+- **Fixed:** the critical `cross-spawn` and high `zod` and `@vercel/blob` advisories.
+- **Remaining:** one moderate `glob` advisory inside `exceljs`'s zip library. Its vulnerable glob path is never called by the app.
+
+## Verification
+- **CI on the v1.3.0 tag:**
+  - Flutter: `analyze` clean, 157 tests passing;
+  - backend: 214 tests passing;
+  - ML: 57 tests passing;
+  - Android and web release builds succeeded.
+- Backend, ML service and web app are all deployed from `573a280`. The live web bundle matches the release build.
+- The release APK is signed `CN=TaleemPlus`. Check it against `SHA256SUMS.txt`.
+- **Not yet verified:** logged-in end-to-end use of the live site, and the APK on a physical device.
+
+---
+
 # TaleemPlus v1.2.0 — Release notes
 
 **Release date:** 2026-11-13 (built and verified; production rollout pending the owner's approval — see *Rollout order* below)
