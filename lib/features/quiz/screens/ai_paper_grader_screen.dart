@@ -18,12 +18,16 @@ import '../../../widgets/app_widgets.dart';
 
 /// Grades short/long answers from a scanned answer sheet.
 ///
-/// OCR runs on every platform through [DocumentTextExtractor] (ML Kit on
-/// Android, Tesseract.js on web). Each answer is compared with the teacher's
-/// answer key by the server's Hugging Face model when enabled (semantic
-/// similarity + feedback), otherwise by an offline keyword match that is
-/// labelled as such. Every score is a suggestion: the teacher reviews and
-/// approves each one, and confirms before the marks are published.
+/// Pipeline: answer-sheet upload → text extraction ([DocumentTextExtractor]:
+/// the server's AI vision model, which reads handwriting, or on-device OCR)
+/// → semantic AI evaluation against the expected answer (rubric marks,
+/// concepts found and missing, feedback, cross-checked by meaning similarity
+/// for a confidence level) → teacher review → approval → publish.
+///
+/// Every score is a suggestion. Medium confidence is highlighted for review;
+/// low confidence (or no AI) requires the teacher to enter the marks; the
+/// teacher approves each answer and confirms before marks are published.
+/// Marks are never published automatically.
 class AiPaperGraderScreen extends StatefulWidget {
   final QuizModel quiz;
   final DocumentTextExtractor? extractor;
@@ -46,9 +50,9 @@ class AiPaperGraderScreenState extends State<AiPaperGraderScreen> {
   final Map<String, GradeSuggestion> _suggestions = {}; // AI/offline detail
   final Set<String> _approved = {}; // questions the teacher has approved
   late List<QuizQuestion> _questions;
-  late final DocumentTextExtractor _extractor =
-      widget.extractor ?? DocumentTextExtractor();
   late final AiTextService _ai = widget.ai ?? AiTextService();
+  late final DocumentTextExtractor _extractor =
+      widget.extractor ?? DocumentTextExtractor(ai: _ai);
 
   @override
   void initState() {
@@ -270,43 +274,104 @@ class AiPaperGraderScreenState extends State<AiPaperGraderScreen> {
     );
   }
 
+  Widget _label(String text) => Padding(
+        padding: const EdgeInsets.only(top: 10, bottom: 4),
+        child: Text(text,
+            style: TextStyle(
+                color: context.appColors.textMuted,
+                fontSize: 10,
+                fontWeight: FontWeight.bold,
+                letterSpacing: 0.6)),
+      );
+
+  Widget _box(String text, {Color? tint}) => Container(
+        width: double.infinity,
+        padding: const EdgeInsets.all(12),
+        decoration: BoxDecoration(
+            color: tint?.withValues(alpha: 0.08) ?? context.appColors.inputFill,
+            borderRadius: BorderRadius.circular(12)),
+        child: Text(text, style: const TextStyle(fontSize: 13, height: 1.4)),
+      );
+
+  Widget _conceptList(
+          String title, List<String> items, IconData icon, Color color) =>
+      items.isEmpty
+          ? const SizedBox.shrink()
+          : Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                _label(title),
+                for (final item in items)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 3),
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Icon(icon, size: 15, color: color),
+                        const SizedBox(width: 6),
+                        Expanded(
+                            child: Text(item,
+                                style: const TextStyle(fontSize: 12.5))),
+                      ],
+                    ),
+                  ),
+              ],
+            );
+
+  static String _verdictLabel(String? v) => switch (v) {
+        'correct' => 'Correct',
+        'partially_correct' => 'Partially correct',
+        'incorrect' => 'Incorrect',
+        'irrelevant' => 'Irrelevant / blank',
+        _ => '',
+      };
+
   Widget _resultPreview(QuizQuestion q) {
+    final c = context.appColors;
     final score = _suggestedMarks[q.id] ?? 0;
     final text = _extractedText[q.id] ?? '';
     final s = _suggestions[q.id];
     final approved = _approved.contains(q.id);
+    final manual = s != null && s.manualRequired && !approved;
+    final confColor = switch (s?.confidence) {
+      'high' => AppColors.success,
+      'medium' => AppColors.warning,
+      _ => AppColors.danger,
+    };
+    final key = (q.answerText ?? '').trim();
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Text("DETECTED TEXT:",
-            style: TextStyle(
-                color: context.appColors.textMuted,
-                fontSize: 10,
-                fontWeight: FontWeight.bold)),
-        const SizedBox(height: 4),
-        Container(
-          width: double.infinity,
-          padding: const EdgeInsets.all(12),
-          decoration: BoxDecoration(
-              color: context.appColors.inputFill,
-              borderRadius: BorderRadius.circular(12)),
-          child: Text(text, style: const TextStyle(fontSize: 13)),
-        ),
+        _label('QUESTION'),
+        Text(q.text,
+            style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
+        if (key.isNotEmpty) ...[
+          _label('EXPECTED ANSWER'),
+          _box(key, tint: AppColors.success),
+        ],
+        _label('STUDENT ANSWER (READ FROM THE SCAN)'),
+        _box(text),
         const SizedBox(height: 12),
         Row(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
-            const Text("SUGGESTED SCORE:",
-                style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
+            Expanded(
+              child: Text(manual ? 'MARKS: ENTER MANUALLY' : 'SUGGESTED MARKS',
+                  style: const TextStyle(
+                      fontWeight: FontWeight.bold, fontSize: 13)),
+            ),
             Container(
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
               decoration: BoxDecoration(
-                  color: AppColors.success.withValues(alpha: 0.1),
+                  color: (manual ? AppColors.warning : AppColors.success)
+                      .withValues(alpha: 0.1),
                   borderRadius: BorderRadius.circular(8)),
-              child: Text("${score.toStringAsFixed(1)} / ${q.marks}",
-                  style: const TextStyle(
-                      color: AppColors.success,
+              child: Text(
+                  manual
+                      ? '— / ${_fmtMarks(q.marks)}'
+                      : '${_fmtMarks(score)} / ${_fmtMarks(q.marks)}',
+                  style: TextStyle(
+                      color: manual ? AppColors.warning : AppColors.success,
                       fontWeight: FontWeight.w900,
                       fontSize: 16)),
             ),
@@ -314,18 +379,45 @@ class AiPaperGraderScreenState extends State<AiPaperGraderScreen> {
         ),
         if (s != null) ...[
           const SizedBox(height: 8),
-          Text(
-              s.method == 'semantic'
-                  ? 'Semantic AI evaluation (Hugging Face) · confidence: ${s.confidence}'
-                  : 'Offline keyword match (not semantic) · confidence: ${s.confidence}',
-              style: TextStyle(
-                  color: context.appColors.textMuted,
-                  fontSize: 11,
-                  fontStyle: FontStyle.italic)),
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              _chip(
+                  s.isSemantic
+                      ? 'Semantic AI evaluation'
+                      : 'Keyword hint only — not AI',
+                  s.isSemantic ? c.accentText : AppColors.warning,
+                  s.isSemantic
+                      ? Icons.auto_awesome
+                      : Icons.text_fields_rounded),
+              if (s.isSemantic)
+                _chip('Confidence: ${s.confidence}', confColor,
+                    Icons.speed_rounded),
+              if (s.verdict != null && _verdictLabel(s.verdict).isNotEmpty)
+                _chip(_verdictLabel(s.verdict), c.textSecondary,
+                    Icons.rule_rounded),
+            ],
+          ),
+          if (s.reasoning.isNotEmpty) ...[
+            _label('WHY THESE MARKS'),
+            Text(s.reasoning, style: const TextStyle(fontSize: 12.5)),
+          ],
+          _conceptList('CORRECT CONCEPTS IDENTIFIED', s.correctConcepts,
+              Icons.check_circle_rounded, AppColors.success),
+          _conceptList('MISSING CONCEPTS', s.missingConcepts,
+              Icons.remove_circle_outline_rounded, AppColors.warning),
+          _conceptList('INCORRECT POINTS', s.incorrectPoints,
+              Icons.cancel_rounded, AppColors.danger),
+          if (!s.isSemantic &&
+              (s.matchedKeywords.isNotEmpty || s.missingKeywords.isNotEmpty))
+            _label('KEYWORDS FOUND: '
+                '${s.matchedKeywords.isEmpty ? 'none' : s.matchedKeywords.join(', ')}'
+                '${s.missingKeywords.isEmpty ? '' : ' · MISSING: ${s.missingKeywords.join(', ')}'}'),
           if (s.feedback.isNotEmpty) ...[
-            const SizedBox(height: 6),
-            Text('Feedback: ${s.feedback}',
-                style: const TextStyle(fontSize: 13)),
+            _label('FEEDBACK FOR THE STUDENT'),
+            Text(s.feedback, style: const TextStyle(fontSize: 13)),
           ],
           for (final r in s.reviewReasons)
             Padding(
@@ -344,25 +436,56 @@ class AiPaperGraderScreenState extends State<AiPaperGraderScreen> {
               ),
             ),
         ],
-        Material(
-          type: MaterialType.transparency,
-          child: CheckboxListTile(
-            contentPadding: EdgeInsets.zero,
-            dense: true,
-            controlAffinity: ListTileControlAffinity.leading,
-            value: approved,
-            onChanged: (v) => setState(
-                () => v == true ? _approved.add(q.id) : _approved.remove(q.id)),
-            title: Text(
-                s != null && s.needsReview && !approved
-                    ? 'Needs your review — check the answer, edit the marks if needed, then approve'
-                    : 'I have reviewed and approve this score',
-                style: const TextStyle(fontSize: 12.5)),
+        if (manual)
+          Padding(
+            padding: const EdgeInsets.only(top: 10),
+            child: OutlinedButton.icon(
+              onPressed: () => _enterMarksManually(q),
+              icon: const Icon(Icons.edit_note_rounded),
+              label: Text(s.isSemantic
+                  ? 'Low confidence — enter the marks yourself'
+                  : 'Enter the marks yourself'),
+            ),
+          )
+        else
+          Material(
+            type: MaterialType.transparency,
+            child: CheckboxListTile(
+              contentPadding: EdgeInsets.zero,
+              dense: true,
+              controlAffinity: ListTileControlAffinity.leading,
+              value: approved,
+              onChanged: (v) => setState(() =>
+                  v == true ? _approved.add(q.id) : _approved.remove(q.id)),
+              title: Text(
+                  s != null && s.needsReview && !approved
+                      ? 'Needs your review — check the answer, edit the marks if needed, then approve'
+                      : 'I have reviewed and approve this score',
+                  style: const TextStyle(fontSize: 12.5)),
+            ),
           ),
-        ),
       ],
     );
   }
+
+  static String _fmtMarks(double v) =>
+      v == v.roundToDouble() ? v.toStringAsFixed(0) : v.toStringAsFixed(1);
+
+  Widget _chip(String text, Color color, IconData icon) => Container(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+        decoration: BoxDecoration(
+          color: color.withValues(alpha: 0.1),
+          borderRadius: BorderRadius.circular(20),
+          border: Border.all(color: color.withValues(alpha: 0.35)),
+        ),
+        child: Row(mainAxisSize: MainAxisSize.min, children: [
+          Icon(icon, size: 13, color: color),
+          const SizedBox(width: 4),
+          Text(text,
+              style: TextStyle(
+                  color: color, fontSize: 11.5, fontWeight: FontWeight.w700)),
+        ]),
+      );
 
   Future<void> _editKeywords(QuizQuestion q) async {
     final ctrl = TextEditingController(text: q.gradingKeywords.join(', '));
@@ -560,7 +683,9 @@ class AiPaperGraderScreenState extends State<AiPaperGraderScreen> {
       });
       if (fallbackReason != null) {
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-            content: Text('$fallbackReason Used offline keyword matching.')));
+            duration: const Duration(seconds: 6),
+            content: Text('$fallbackReason Only a keyword hint is shown — '
+                'please enter the marks for this answer yourself.')));
       }
     } catch (e) {
       if (mounted) {
