@@ -103,6 +103,7 @@ Map<String, dynamic> loadFixtures() {
   }
 
   collect(fixtures);
+  _reanchorBillingPeriods(fixtures);
   if (dues.isEmpty) return fixtures;
   final latest = dues.reduce((a, b) => a.isAfter(b) ? a : b);
   final shift =
@@ -124,6 +125,52 @@ Map<String, dynamic> loadFixtures() {
 
   reanchor(fixtures);
   return fixtures;
+}
+
+/// Fee screens default to the current month, so recorded `billing_period`
+/// values ("YYYY-MM") are shifted by whole months so the most recent one is
+/// the current month (relative order is kept). Without this, the parent
+/// "PAY NOW" flow found no challan once the calendar left the recording
+/// month.
+void _reanchorBillingPeriods(Map<String, dynamic> fixtures) {
+  final pattern = RegExp(r'^(\d{4})-(\d{2})$');
+  int? index(dynamic v) {
+    final m = v is String ? pattern.firstMatch(v) : null;
+    return m == null
+        ? null
+        : int.parse(m.group(1)!) * 12 + int.parse(m.group(2)!) - 1;
+  }
+
+  var latest = -1;
+  void collect(dynamic node) {
+    if (node is Map) {
+      final i = index(node['billing_period']);
+      if (i != null && i > latest) latest = i;
+      node.values.forEach(collect);
+    } else if (node is List) {
+      node.forEach(collect);
+    }
+  }
+
+  collect(fixtures);
+  if (latest < 0) return;
+  final now = DateTime.now();
+  final shift = now.year * 12 + now.month - 1 - latest;
+  void apply(dynamic node) {
+    if (node is Map) {
+      final i = index(node['billing_period']);
+      if (i != null) {
+        final t = i + shift;
+        node['billing_period'] =
+            '${t ~/ 12}-${(t % 12 + 1).toString().padLeft(2, '0')}';
+      }
+      node.values.forEach(apply);
+    } else if (node is List) {
+      node.forEach(apply);
+    }
+  }
+
+  apply(fixtures);
 }
 
 final _uuid = RegExp(
