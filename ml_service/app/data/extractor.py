@@ -86,7 +86,8 @@ def extract_fee_rows(database_url: str, academy_id: str, as_of: date | None = No
                      AND CASE WHEN pg_input_is_valid(a."logDate", 'date') THEN a."logDate"::date END < f."issueDate"::date
                      AND CASE WHEN pg_input_is_valid(a."logDate", 'date') THEN a."logDate"::date END >= f."issueDate"::date - 90
                      AND a."recordedAt" < f."issueDate"
-                     AND a."status" IN ('PRESENT','LATE')) AS att_present
+                     AND a."status" IN ('PRESENT','LATE')) AS att_present,
+                 (COALESCE(u."extraInfo", '') LIKE 'demo-seed%%') AS is_demo
             FROM fee_challans f JOIN users u ON u."id"=f."studentId"
            WHERE f."academyId"=%s AND u."academyId"=f."academyId"
              AND u."role"='STUDENT' AND u."accountStatus"='ACTIVE'
@@ -126,6 +127,9 @@ def extract_fee_rows(database_url: str, academy_id: str, as_of: date | None = No
         ontime_count = int(row.pop("prior_ontime_count") or 0)
         row["consistency"] = ontime_count / paid_count if paid_count else None
         row["label"] = int(late)
+        # Provenance only (never a model feature): seeded demo students carry
+        # a `demo-seed-*` marker, so reports can say how much data is demo.
+        row["is_demo"] = int(bool(row.pop("is_demo", False)))
         for key in ("status", "due_date", "amount"):
             row.pop(key, None)
         result.append(row)
@@ -152,7 +156,8 @@ def extract_performance_rows(database_url: str, academy_id: str):
                      AND a."studentId"=m."studentId"
                      AND CASE WHEN pg_input_is_valid(a."logDate", 'date') THEN a."logDate"::date END < q."testDate"::date
                      AND CASE WHEN pg_input_is_valid(a."logDate", 'date') THEN a."logDate"::date END >= q."testDate"::date - 90
-                     AND a."recordedAt" < q."testDate")::float8 AS attendance_pct
+                     AND a."recordedAt" < q."testDate")::float8 AS attendance_pct,
+                 (COALESCE(u."extraInfo", '') LIKE 'demo-seed%%') AS is_demo
             FROM test_marks m JOIN quizzes q ON q."id"=m."quizId"
               JOIN users u ON u."id"=m."studentId"
            WHERE m."academyId"=%s AND q."academyId"=m."academyId"
@@ -170,4 +175,5 @@ def extract_performance_rows(database_url: str, academy_id: str):
         row["attendance_pct"] = float(row["attendance_pct"]) if row["attendance_pct"] is not None else None
         row["target"] = float(row["target"])
         row["prior_count"] = int(row["prior_count"] or 0)
+        row["is_demo"] = int(bool(row.pop("is_demo", False)))
     return rows

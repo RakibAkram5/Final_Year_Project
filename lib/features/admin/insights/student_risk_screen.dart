@@ -416,8 +416,18 @@ class StudentRiskCard extends StatelessWidget {
                     ),
                   ),
                   const SizedBox(width: 8),
-                  StatusPill(riskLabel(s.risk), p.risk(s.risk),
-                      icon: riskIcon(s.risk)),
+                  Column(
+                    crossAxisAlignment: CrossAxisAlignment.end,
+                    children: [
+                      StatusPill(riskLabel(s.risk), p.risk(s.risk),
+                          icon: riskIcon(s.risk)),
+                      if (s.isDemo) ...[
+                        const SizedBox(height: 4),
+                        StatusPill('Demo record', p.neutral,
+                            icon: Icons.science_outlined),
+                      ],
+                    ],
+                  ),
                 ],
               ),
               const SizedBox(height: 10),

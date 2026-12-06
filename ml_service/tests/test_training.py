@@ -83,3 +83,27 @@ def test_time_split_uses_row_share_not_date_count():
     assert set(valid_df["d"]) == {"2026-10-01", "2026-11-08"}
     assert train_df["d"].max() < valid_df["d"].min()   # strictly chronological
     assert len(train_df) + len(valid_df) == len(frame)
+
+
+def test_fee_evaluation_reports_context_and_keeps_provenance_out_of_features(tmp_path):
+    rows = []
+    origin = date(2024, 1, 1)
+    for day in range(80):
+        label = day % 2
+        rows.append({
+            "issue_date": origin + timedelta(days=day), "attendance_pct": 90 - label * 70,
+            "late_count": label * 3, "delay_avg": label * 10,
+            "consistency": 1 - label, "outstanding": 1000, "label": label,
+            "is_demo": 1 if day < 60 else 0,
+        })
+    meta = train("fee-risk", rows, tmp_path, "academy-hash", minimum=40)
+    metrics = meta["metrics"]["metrics"]
+    assert 0 <= metrics["brier"] <= 1
+    assert {"precision", "recall", "f1", "roc_auc"}.issubset(metrics)
+    evaluation = meta["metrics"]["evaluation"]
+    assert evaluation["training_rows"] + evaluation["validation_rows"] == 80
+    assert evaluation["demo_share"] == 0.75
+    assert 0 < evaluation["validation_positive_rate"] < 1
+    assert evaluation["majority_class_accuracy"] >= 0.5
+    # Provenance is reported, never learned from.
+    assert "is_demo" not in meta["features"]
