@@ -118,6 +118,28 @@ const getTimetable = async (req, res, next) => {
       include: slotInclude,
       orderBy: [{ dayOfWeek: 'asc' }, { startTime: 'asc' }]
     });
+
+    // Academy-wide breaks (no class) are part of everyone's day. Admins
+    // already receive them; other roles get the ones on days they have
+    // lessons, so an empty timetable stays empty.
+    if (req.user.role !== 'ADMIN' && slots.length) {
+      const lessonDays = [...new Set(slots.map((s) => s.dayOfWeekInt).filter(Boolean))];
+      const breaks = await prisma.timetableSlot.findMany({
+        where: {
+          academyId: req.academyId,
+          isBreak: true,
+          classId: null,
+          dayOfWeekInt: { in: lessonDays },
+          ...(req.query.semester ? { semester: String(req.query.semester) } : {})
+        },
+        include: slotInclude
+      });
+      const seen = new Set(slots.map((s) => s.id));
+      slots.push(...breaks.filter((b) => !seen.has(b.id)));
+      slots.sort((a, b) =>
+        (a.dayOfWeekInt || 0) - (b.dayOfWeekInt || 0) ||
+        (a.startMinutes ?? parseMinutes(a.startTime, 0)) - (b.startMinutes ?? parseMinutes(b.startTime, 0)));
+    }
     return sendSuccess(res, slots.map(formatSlot));
   } catch (err) {
     next(err);
@@ -197,8 +219,23 @@ const normaliseSlotInput = async (req, existing = null) => {
   };
 };
 
+/**
+ * Returns a message describing the first booking that clashes with `data`
+ * (same teacher, same class, same class-section — the students are the same
+ * people across subjects — or same room), or null when the time is free.
+ */
 const findCollision = async (data, excludeId = null) => {
   if (data.isBreak) return null;
+  const sectionFilters = [];
+  if (data.classId) {
+    const cls = await prisma.class.findUnique({
+      where: { id: data.classId },
+      select: { classSectionId: true, className: true, section: true }
+    });
+    if (cls?.classSectionId) sectionFilters.push({ class: { classSectionId: cls.classSectionId } });
+    if (cls) sectionFilters.push({ class: { className: cls.className, section: cls.section } });
+  }
+  const room = (data.room || '').trim();
   const slots = await prisma.timetableSlot.findMany({
     where: {
       academyId: data.academyId,
@@ -207,15 +244,30 @@ const findCollision = async (data, excludeId = null) => {
       ...(excludeId ? { id: { not: excludeId } } : {}),
       OR: [
         ...(data.teacherId ? [{ teacherId: data.teacherId }] : []),
-        ...(data.classId ? [{ classId: data.classId }] : [])
+        ...(data.classId ? [{ classId: data.classId }] : []),
+        ...sectionFilters,
+        ...(room ? [{ room: { equals: room, mode: 'insensitive' } }] : [])
       ]
-    }
+    },
+    include: { class: { select: { classSectionId: true, className: true, section: true } } }
   });
-  return slots.find((slot) => {
+  const clash = slots.find((slot) => {
     const start = slot.startMinutes ?? parseMinutes(slot.startTime, 0);
     const end = slot.endMinutes ?? parseMinutes(slot.endTime, 0);
     return data.startMinutes < end && data.endMinutes > start;
   });
+  if (!clash) return null;
+  const when = `${clash.startTime}-${clash.endTime}`;
+  if (data.teacherId && clash.teacherId === data.teacherId) {
+    return `The teacher is already scheduled for ${clash.subject} at ${when}.`;
+  }
+  if (data.classId && clash.classId === data.classId) {
+    return `This class is already scheduled at ${when}.`;
+  }
+  if (room && (clash.room || '').trim().toLowerCase() === room.toLowerCase()) {
+    return `Room ${room} is already booked at ${when}.`;
+  }
+  return `This class section already has ${clash.subject} at ${when}.`;
 };
 
 const createTimetableSlot = async (req, res, next) => {
@@ -224,15 +276,13 @@ const createTimetableSlot = async (req, res, next) => {
     try {
       data = await normaliseSlotInput(req);
     } catch (error) {
+      if (error.statusCode) throw error; // e.g. 403 for another academy's class or teacher
       return res.status(400).json({ success: false, message: error.message });
     }
 
     const collision = await findCollision(data);
     if (collision) {
-      return res.status(409).json({
-        success: false,
-        message: 'The teacher or class is already scheduled during this time.'
-      });
+      return res.status(409).json({ success: false, message: collision });
     }
 
     const slot = await prisma.timetableSlot.create({
@@ -259,15 +309,13 @@ const updateTimetableSlot = async (req, res, next) => {
     try {
       data = await normaliseSlotInput(req, existing);
     } catch (error) {
+      if (error.statusCode) throw error; // e.g. 403 for another academy's class or teacher
       return res.status(400).json({ success: false, message: error.message });
     }
 
     const collision = await findCollision(data, existing.id);
     if (collision) {
-      return res.status(409).json({
-        success: false,
-        message: 'The teacher or class is already scheduled during this time.'
-      });
+      return res.status(409).json({ success: false, message: collision });
     }
 
     const slot = await prisma.timetableSlot.update({

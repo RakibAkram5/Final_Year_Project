@@ -305,28 +305,34 @@ class _TimetableManagementScreenState extends State<TimetableManagementScreen> {
     }
     final days = byDay.keys.toList()..sort();
 
+    // One flat, lazily built list (day header rows + slot rows): an academy
+    // timetable can hold thousands of slots, so slots are only built when
+    // they scroll into view instead of a whole day at a time.
+    final rows = <Object>[];
+    for (final day in days) {
+      rows.add(day);
+      rows.addAll(byDay[day]!);
+    }
+
     return ListView.builder(
       padding: const EdgeInsets.fromLTRB(16, 8, 16, 90),
-      itemCount: days.length,
+      itemCount: rows.length,
       itemBuilder: (context, i) {
-        final day = days[i];
-        final daySlots = byDay[day]!;
-        return Padding(
-          padding: const EdgeInsets.only(bottom: 16),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(TimetableSlot.weekdayNames[day - 1].toUpperCase(),
-                  style: TextStyle(
-                      color: context.appColors.accentText,
-                      fontSize: 12,
-                      fontWeight: FontWeight.w800,
-                      letterSpacing: 1)),
-              const SizedBox(height: 8),
-              ...daySlots.map((s) => _slotCard(s, classes, academyId)),
-            ],
-          ),
-        );
+        final row = rows[i];
+        if (row is int) {
+          return Padding(
+            padding: EdgeInsets.only(top: i == 0 ? 0 : 8, bottom: 8),
+            child: Text(
+                '${TimetableSlot.weekdayNames[row - 1].toUpperCase()}'
+                '  •  ${byDay[row]!.length}',
+                style: TextStyle(
+                    color: context.appColors.accentText,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w800,
+                    letterSpacing: 1)),
+          );
+        }
+        return _slotCard(row as TimetableSlot, classes, academyId);
       },
     );
   }
