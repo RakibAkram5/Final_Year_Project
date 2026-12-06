@@ -153,6 +153,11 @@ describe('AI text pipelines', () => {
         .rejects.toMatchObject({ code: 'AI_INVALID' });
     });
 
+    it('turns no-break spaces and hyphens into plain ones so dates match the source', async () => {
+      global.fetch = jest.fn(async () => chatReply('On 20 November 1985 First‑Come'));
+      expect(await hf().chat([{ role: 'user', content: 'x' }])).toBe('On 20 November 1985 First-Come');
+    });
+
     it('strips reasoning blocks from replies', async () => {
       global.fetch = jest.fn(async () => chatReply('<think>hmm</think>{"a":1}'));
       expect(await hf().chatJson([{ role: 'user', content: 'x' }], () => [])).toEqual({ a: 1 });

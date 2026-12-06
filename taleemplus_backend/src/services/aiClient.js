@@ -183,7 +183,14 @@ async function post(url, body, { auth, deadline = Date.now() + 55000, onHeaders 
   throw lastError || timeoutError();
 }
 
-const stripThinking = (text) => String(text || '').replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+/**
+ * Plain typography: some models write narrow/no-break spaces (U+00A0,
+ * U+2007, U+202F) and non-breaking hyphens (U+2010, U+2011). They break
+ * matching against the source ("20 November 1985") and render as boxes in
+ * PDF fonts, so they become an ordinary space and hyphen.
+ */
+const plainTypography = (text) => text.replace(/[   ]/g, ' ').replace(/[‐‑]/g, '-');
+const stripThinking = (text) => plainTypography(String(text || '').replace(/<think>[\s\S]*?<\/think>/gi, '')).trim();
 
 async function chatOnce(p, messages, { temperature, maxTokens, deadline }) {
   const model = p.model();
