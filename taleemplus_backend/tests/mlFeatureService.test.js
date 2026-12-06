@@ -17,6 +17,26 @@ describe('academy-scoped ML feature engineering', () => {
     });
   });
 
+  it('matches the training extractor: whole calendar days, no current-bill fine, open bills only', () => {
+    const now = new Date('2026-12-06T00:00:00Z');
+    const rows = buildFeeFeatures(['a', 'b'], [
+      // Paid at 15:00 on the due date: on time in training (paidAt::date <= dueDate::date).
+      { studentId: 'a', status: 'PAID', issueDate: new Date('2026-10-01'), dueDate: new Date('2026-10-10T00:00:00Z'), paidAt: new Date('2026-10-10T15:00:00Z'), totalAmount: 100, fine: 0 },
+      // Paid 3 days and some hours late: 3 whole days, not 3.4.
+      { studentId: 'a', status: 'PAID', issueDate: new Date('2026-09-01'), dueDate: new Date('2026-09-10T00:00:00Z'), paidAt: new Date('2026-09-13T10:00:00Z'), totalAmount: 100, fine: 0 },
+      // Older unpaid bill (with its own fine) + current open bill whose fine encodes lateness.
+      { studentId: 'a', status: 'OVERDUE', issueDate: new Date('2026-10-15'), dueDate: new Date('2026-10-25'), paidAt: null, totalAmount: 550, fine: 50 },
+      { studentId: 'a', status: 'OVERDUE', issueDate: new Date('2026-11-01'), dueDate: new Date('2026-11-10'), paidAt: null, totalAmount: 520, fine: 20 },
+      { studentId: 'b', status: 'PAID', issueDate: new Date('2026-11-01'), dueDate: new Date('2026-11-10'), paidAt: new Date('2026-11-05'), totalAmount: 500, fine: 0 },
+    ], [], now);
+    expect(rows.get('a')).toMatchObject({ late_count: 1, delay_avg: 1.5, consistency: 0.5, outstanding: 1050 });
+    expect(rows.get('a').has_open_bill).toBe(true);
+    expect(rows.get('b').has_open_bill).toBe(false);
+    // has_open_bill is not a model feature and must not be sent to the ML service.
+    expect(Object.keys(rows.get('a')).sort()).toEqual(['attendance_pct', 'consistency', 'delay_avg', 'late_count', 'outstanding']);
+    expect(JSON.parse(JSON.stringify(rows.get('a')))).not.toHaveProperty('has_open_bill');
+  });
+
   it('keeps performance features grouped by student and subject without IDs in features', () => {
     const rows = buildPerformanceFeatures([
       { studentId: 'student-a', subject: 'Science', percentage: 80 },

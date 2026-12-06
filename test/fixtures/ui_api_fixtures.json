@@ -756,7 +756,731 @@
     "createdAt": "2026-11-08T19:51:17.764Z",
     "contentPath": "/files/d0e18346-e14b-4e9b-a58b-a7a23a4b0259/content"
    }
-  ]
+  ],
+  "GET /admin/ml/insights": {
+   "generated_at": "2026-12-06T09:00:00.000Z",
+   "scope": {
+    "sectionId": null,
+    "students": 24,
+    "sections": [
+     {
+      "id": "11111111-1111-4111-8111-111111111111",
+      "label": "9th - Matric Science - A",
+      "students": 8
+     },
+     {
+      "id": "22222222-2222-4222-8222-222222222222",
+      "label": "10th - Matric Computer Science - B",
+      "students": 8
+     },
+     {
+      "id": "33333333-3333-4333-8333-333333333333",
+      "label": "1st Year - FSc Pre-Engineering (Evening) - A",
+      "students": 8
+     }
+    ]
+   },
+   "overview": {
+    "total_students": 24,
+    "assessed": 24,
+    "excellent": 7,
+    "average": 10,
+    "needs_improvement": 7,
+    "not_assessed": 0,
+    "academy_average": 60.4,
+    "total_assessments": 384,
+    "bands": {
+     "excellent": "80% and above",
+     "average": "50–79%",
+     "needs_improvement": "below 50%"
+    }
+   },
+   "risk": {
+    "high": 3,
+    "medium": 12,
+    "low": 9,
+    "insufficient_data": 0,
+    "rule": "High: average below 40%, attendance below 60%, or both an academic and an attendance concern. Medium: one concern (average below 50%, marks falling across recent assessments, attendance below 75%, or an AI forecast below 50%). Low: none of these. Fee matters are shown separately and do not change the academic risk level."
+   },
+   "trends": {
+    "monthly": [
+     {
+      "month": "2026-09",
+      "label": "Sep 2026",
+      "average": 62.6,
+      "assessments": 96,
+      "students": 24
+     },
+     {
+      "month": "2026-10",
+      "label": "Oct 2026",
+      "average": 60.9,
+      "assessments": 96,
+      "students": 24
+     },
+     {
+      "month": "2026-11",
+      "label": "Nov 2026",
+      "average": 60.2,
+      "assessments": 96,
+      "students": 24
+     },
+     {
+      "month": "2026-12",
+      "label": "Dec 2026",
+      "average": 57.7,
+      "assessments": 96,
+      "students": 24
+     }
+    ],
+    "classes": [
+     {
+      "key": "33333333-3333-4333-8333-333333333333",
+      "label": "1st Year - FSc Pre-Engineering (Evening) - A",
+      "sectionId": "33333333-3333-4333-8333-333333333333",
+      "average": 51.5,
+      "assessments": 160,
+      "students": 8
+     },
+     {
+      "key": "11111111-1111-4111-8111-111111111111",
+      "label": "9th - Matric Science - A",
+      "sectionId": "11111111-1111-4111-8111-111111111111",
+      "average": 69.8,
+      "assessments": 96,
+      "students": 8
+     },
+     {
+      "key": "22222222-2222-4222-8222-222222222222",
+      "label": "10th - Matric Computer Science - B",
+      "sectionId": "22222222-2222-4222-8222-222222222222",
+      "average": 64.4,
+      "assessments": 128,
+      "students": 8
+     }
+    ],
+    "exam_comparison": [
+     {
+      "subject": "Chemistry",
+      "previous": 63.5,
+      "current": 61.2,
+      "change": -2.3,
+      "students": 24
+     },
+     {
+      "subject": "Computer Science",
+      "previous": 52.4,
+      "current": 49.1,
+      "change": -3.3,
+      "students": 8
+     },
+     {
+      "subject": "English",
+      "previous": 60.4,
+      "current": 56.9,
+      "change": -3.5,
+      "students": 16
+     },
+     {
+      "subject": "Mathematics",
+      "previous": 63.7,
+      "current": 61.8,
+      "change": -1.9,
+      "students": 24
+     },
+     {
+      "subject": "Physics",
+      "previous": 56,
+      "current": 53.4,
+      "change": -2.6,
+      "students": 24
+     }
+    ]
+   },
+   "subjects": {
+    "strongest": {
+     "subject": "Mathematics",
+     "average": 64
+    },
+    "weakest": {
+     "subject": "Computer Science",
+     "average": 54.3
+    },
+    "list": [
+     {
+      "subject": "Mathematics",
+      "average": 64,
+      "assessments": 96,
+      "students": 24,
+      "below_pass": 7,
+      "share_below_pass": 29.2,
+      "needs_attention": true
+     },
+     {
+      "subject": "Chemistry",
+      "average": 63.6,
+      "assessments": 96,
+      "students": 24,
+      "below_pass": 7,
+      "share_below_pass": 29.2,
+      "needs_attention": true
+     },
+     {
+      "subject": "English",
+      "average": 59.9,
+      "assessments": 64,
+      "students": 16,
+      "below_pass": 6,
+      "share_below_pass": 37.5,
+      "needs_attention": true
+     },
+     {
+      "subject": "Physics",
+      "average": 55.8,
+      "assessments": 96,
+      "students": 24,
+      "below_pass": 9,
+      "share_below_pass": 37.5,
+      "needs_attention": true
+     },
+     {
+      "subject": "Computer Science",
+      "average": 54.3,
+      "assessments": 32,
+      "students": 8,
+      "below_pass": 3,
+      "share_below_pass": 37.5,
+      "needs_attention": true
+     }
+    ],
+    "needs_attention": [
+     "Computer Science",
+     "Physics",
+     "English",
+     "Chemistry",
+     "Mathematics"
+    ]
+   },
+   "fees": {
+    "currency": "PKR",
+    "challans": 96,
+    "billed": 480000,
+    "collected": 320500,
+    "pending": 120000,
+    "overdue": 39500,
+    "overdue_challans": 8,
+    "collection_rate": 66.8,
+    "monthly": [
+     {
+      "period": "2026-09",
+      "label": "Sep 2026",
+      "billed": 120000,
+      "collected": 120000,
+      "pending": 0,
+      "overdue": 0,
+      "challans": 24,
+      "collection_rate": 100
+     },
+     {
+      "period": "2026-10",
+      "label": "Oct 2026",
+      "billed": 120000,
+      "collected": 120000,
+      "pending": 0,
+      "overdue": 0,
+      "challans": 24,
+      "collection_rate": 100
+     },
+     {
+      "period": "2026-11",
+      "label": "Nov 2026",
+      "billed": 120000,
+      "collected": 80500,
+      "pending": 0,
+      "overdue": 39500,
+      "challans": 24,
+      "collection_rate": 67.1
+     },
+     {
+      "period": "2026-12",
+      "label": "Dec 2026",
+      "billed": 120000,
+      "collected": 0,
+      "pending": 120000,
+      "overdue": 0,
+      "challans": 24,
+      "collection_rate": 0
+     }
+    ]
+   },
+   "attention": {
+    "count": 15,
+    "students": [
+     {
+      "studentId": "aaaaaaaa-0000-4000-8000-000000000005",
+      "name": "Zainab Raza",
+      "rollNumber": "06",
+      "classLabel": "1st Year - FSc Pre-Engineering (Evening) - A",
+      "sectionIds": [
+       "33333333-3333-4333-8333-333333333333"
+      ],
+      "risk": "high",
+      "performance_band": "needs_improvement",
+      "average": 27.4,
+      "assessments": 20,
+      "attendance_pct": 82.5,
+      "trend": "declining",
+      "overdue_amount": 0,
+      "fee_risk": null,
+      "concerns": [
+       "Average 27.4% across 20 assessments (below 50%).",
+       "Chemistry marks fell in consecutive assessments (36% → 27% → 17%).",
+       "Computer Science marks fell in consecutive assessments (34% → 25% → 16%).",
+       "English marks fell in consecutive assessments (39% → 27% → 11%).",
+       "Mathematics marks fell in consecutive assessments (28% → 25% → 9%).",
+       "Physics marks fell in consecutive assessments (23% → 20% → 5%)."
+      ],
+      "primary_action": "Arrange additional support in Physics (average 18.8%).",
+      "priority": 3681.4
+     },
+     {
+      "studentId": "aaaaaaaa-0000-4000-8000-000000000000",
+      "name": "[TEST] Muhammad Abdul Rehman Siddiqui Chaudhry",
+      "rollNumber": "01",
+      "classLabel": "9th - Matric Science - A",
+      "sectionIds": [
+       "11111111-1111-4111-8111-111111111111"
+      ],
+      "risk": "high",
+      "performance_band": "needs_improvement",
+      "average": 20.6,
+      "assessments": 12,
+      "attendance_pct": 60,
+      "trend": "declining",
+      "overdue_amount": 0,
+      "fee_risk": null,
+      "concerns": [
+       "Average 20.6% across 12 assessments (below 50%).",
+       "Chemistry marks fell in consecutive assessments (24% → 18% → 12%).",
+       "Mathematics marks fell in consecutive assessments (29% → 21% → 11%).",
+       "Physics marks fell in consecutive assessments (18% → 13% → 5%).",
+       "Attendance 60% over the last 90 days (16 of 40 sessions missed)."
+      ],
+      "primary_action": "Contact parents about attendance (60% over the last 90 days).",
+      "priority": 3599.4
+     },
+     {
+      "studentId": "aaaaaaaa-0000-4000-8000-000000000010",
+      "name": "Ahmed Malik",
+      "rollNumber": "11",
+      "classLabel": "10th - Matric Computer Science - B",
+      "sectionIds": [
+       "22222222-2222-4222-8222-222222222222"
+      ],
+      "risk": "high",
+      "performance_band": "needs_improvement",
+      "average": 29.9,
+      "assessments": 16,
+      "attendance_pct": 92.5,
+      "trend": "declining",
+      "overdue_amount": 0,
+      "fee_risk": null,
+      "concerns": [
+       "Average 29.9% across 16 assessments (below 50%).",
+       "Chemistry marks fell in consecutive assessments (31% → 26% → 20%).",
+       "English marks dropped 21 points (33% → 12%).",
+       "Mathematics marks fell in consecutive assessments (31% → 29% → 17%).",
+       "Physics marks fell in consecutive assessments (33% → 17% → 10%)."
+      ],
+      "primary_action": "Arrange additional support in Physics (average 25.8%).",
+      "priority": 3573.9
+     },
+     {
+      "studentId": "aaaaaaaa-0000-4000-8000-000000000020",
+      "name": "Saad Khan",
+      "rollNumber": "21",
+      "classLabel": "1st Year - FSc Pre-Engineering (Evening) - A",
+      "sectionIds": [
+       "33333333-3333-4333-8333-333333333333"
+      ],
+      "risk": "medium",
+      "performance_band": "needs_improvement",
+      "average": 43.8,
+      "assessments": 20,
+      "attendance_pct": 97.5,
+      "trend": "declining",
+      "overdue_amount": 5500,
+      "fee_risk": null,
+      "concerns": [
+       "Average 43.8% across 20 assessments (below 50%).",
+       "Chemistry marks fell in consecutive assessments (44% → 39% → 30%).",
+       "Computer Science marks fell in consecutive assessments (53% → 41% → 29%).",
+       "English marks fell in consecutive assessments (54% → 45% → 26%).",
+       "Mathematics marks fell in consecutive assessments (52% → 45% → 38%).",
+       "Physics marks fell in consecutive assessments (48% → 27% → 20%).",
+       "1 overdue fee challan (Rs 5,500)."
+      ],
+      "primary_action": "Arrange additional support in Physics (average 37%).",
+      "priority": 2657.5
+     },
+     {
+      "studentId": "aaaaaaaa-0000-4000-8000-000000000015",
+      "name": "Fatima Butt",
+      "rollNumber": "16",
+      "classLabel": "9th - Matric Science - A",
+      "sectionIds": [
+       "11111111-1111-4111-8111-111111111111"
+      ],
+      "risk": "medium",
+      "performance_band": "average",
+      "average": 64.2,
+      "assessments": 12,
+      "attendance_pct": 90,
+      "trend": "declining",
+      "overdue_amount": 4500,
+      "fee_risk": null,
+      "concerns": [
+       "Chemistry marks fell in consecutive assessments (72% → 57% → 48%).",
+       "Mathematics marks fell in consecutive assessments (73% → 64% → 58%).",
+       "Physics marks fell in consecutive assessments (62% → 55% → 47%).",
+       "1 overdue fee challan (Rs 4,500)."
+      ],
+      "primary_action": "Ask the Chemistry teacher to review recent results (72% → 48%).",
+      "priority": 2340.8
+     },
+     {
+      "studentId": "aaaaaaaa-0000-4000-8000-000000000014",
+      "name": "Hamza Malik",
+      "rollNumber": "15",
+      "classLabel": "1st Year - FSc Pre-Engineering (Evening) - A",
+      "sectionIds": [
+       "33333333-3333-4333-8333-333333333333"
+      ],
+      "risk": "medium",
+      "performance_band": "average",
+      "average": 52.9,
+      "assessments": 20,
+      "attendance_pct": 60,
+      "trend": "stable",
+      "overdue_amount": 5500,
+      "fee_risk": null,
+      "concerns": [
+       "Attendance 60% over the last 90 days (16 of 40 sessions missed).",
+       "1 overdue fee challan (Rs 5,500)."
+      ],
+      "primary_action": "Contact parents about attendance (60% over the last 90 days).",
+      "priority": 2167.1
+     }
+    ]
+   },
+   "recommendations": [
+    {
+     "id": "subject:Physics",
+     "category": "academic",
+     "priority": "high",
+     "title": "Arrange additional classes in Physics",
+     "detail": "9 students average below 50% in Physics (subject average 55.8%).",
+     "count": 9,
+     "students": [
+      {
+       "studentId": "aaaaaaaa-0000-4000-8000-000000000000",
+       "name": "[TEST] Muhammad Abdul Rehman Siddiqui Chaudhry",
+       "classLabel": "9th - Matric Science - A",
+       "risk": "high",
+       "detail": "Physics average 15%"
+      },
+      {
+       "studentId": "aaaaaaaa-0000-4000-8000-000000000005",
+       "name": "Zainab Raza",
+       "classLabel": "1st Year - FSc Pre-Engineering (Evening) - A",
+       "risk": "high",
+       "detail": "Physics average 18.8%"
+      },
+      {
+       "studentId": "aaaaaaaa-0000-4000-8000-000000000010",
+       "name": "Ahmed Malik",
+       "classLabel": "10th - Matric Computer Science - B",
+       "risk": "high",
+       "detail": "Physics average 25.8%"
+      },
+      {
+       "studentId": "aaaaaaaa-0000-4000-8000-000000000020",
+       "name": "Saad Khan",
+       "classLabel": "1st Year - FSc Pre-Engineering (Evening) - A",
+       "risk": "medium",
+       "detail": "Physics average 37%"
+      },
+      {
+       "studentId": "aaaaaaaa-0000-4000-8000-000000000022",
+       "name": "Ahmed Malik",
+       "classLabel": "10th - Matric Computer Science - B",
+       "risk": "medium",
+       "detail": "Physics average 37%"
+      }
+     ]
+    },
+    {
+     "id": "subject:Chemistry",
+     "category": "academic",
+     "priority": "high",
+     "title": "Arrange additional classes in Chemistry",
+     "detail": "7 students average below 50% in Chemistry (subject average 63.6%).",
+     "count": 7,
+     "students": [
+      {
+       "studentId": "aaaaaaaa-0000-4000-8000-000000000000",
+       "name": "[TEST] Muhammad Abdul Rehman Siddiqui Chaudhry",
+       "classLabel": "9th - Matric Science - A",
+       "risk": "high",
+       "detail": "Chemistry average 21.3%"
+      },
+      {
+       "studentId": "aaaaaaaa-0000-4000-8000-000000000010",
+       "name": "Ahmed Malik",
+       "classLabel": "10th - Matric Computer Science - B",
+       "risk": "high",
+       "detail": "Chemistry average 30.8%"
+      },
+      {
+       "studentId": "aaaaaaaa-0000-4000-8000-000000000005",
+       "name": "Zainab Raza",
+       "classLabel": "1st Year - FSc Pre-Engineering (Evening) - A",
+       "risk": "high",
+       "detail": "Chemistry average 31.5%"
+      },
+      {
+       "studentId": "aaaaaaaa-0000-4000-8000-000000000020",
+       "name": "Saad Khan",
+       "classLabel": "1st Year - FSc Pre-Engineering (Evening) - A",
+       "risk": "medium",
+       "detail": "Chemistry average 42.3%"
+      },
+      {
+       "studentId": "aaaaaaaa-0000-4000-8000-000000000008",
+       "name": "Saad Khan",
+       "classLabel": "1st Year - FSc Pre-Engineering (Evening) - A",
+       "risk": "medium",
+       "detail": "Chemistry average 43.5%"
+      }
+     ]
+    },
+    {
+     "id": "fees_overdue",
+     "category": "fees",
+     "priority": "medium",
+     "title": "Follow up on overdue fees from 8 students",
+     "detail": "Rs 39,500 is past its due date.",
+     "count": 8,
+     "students": [
+      {
+       "studentId": "aaaaaaaa-0000-4000-8000-000000000014",
+       "name": "Hamza Malik",
+       "classLabel": "1st Year - FSc Pre-Engineering (Evening) - A",
+       "risk": "medium",
+       "detail": "Rs 5,500 overdue"
+      },
+      {
+       "studentId": "aaaaaaaa-0000-4000-8000-000000000020",
+       "name": "Saad Khan",
+       "classLabel": "1st Year - FSc Pre-Engineering (Evening) - A",
+       "risk": "medium",
+       "detail": "Rs 5,500 overdue"
+      },
+      {
+       "studentId": "aaaaaaaa-0000-4000-8000-000000000004",
+       "name": "Usman Khan",
+       "classLabel": "10th - Matric Computer Science - B",
+       "risk": "low",
+       "detail": "Rs 5,000 overdue"
+      },
+      {
+       "studentId": "aaaaaaaa-0000-4000-8000-000000000019",
+       "name": "Hira Butt",
+       "classLabel": "10th - Matric Computer Science - B",
+       "risk": "medium",
+       "detail": "Rs 5,000 overdue"
+      },
+      {
+       "studentId": "aaaaaaaa-0000-4000-8000-000000000022",
+       "name": "Ahmed Malik",
+       "classLabel": "10th - Matric Computer Science - B",
+       "risk": "medium",
+       "detail": "Rs 5,000 overdue"
+      }
+     ]
+    },
+    {
+     "id": "declining",
+     "category": "academic",
+     "priority": "medium",
+     "title": "Review 6 students whose marks are falling",
+     "detail": "Marks fell in consecutive assessments or dropped sharply in at least one subject.",
+     "count": 6,
+     "students": [
+      {
+       "studentId": "aaaaaaaa-0000-4000-8000-000000000005",
+       "name": "Zainab Raza",
+       "classLabel": "1st Year - FSc Pre-Engineering (Evening) - A",
+       "risk": "high",
+       "detail": "Chemistry marks fell in consecutive assessments (36% → 27% → 17%)."
+      },
+      {
+       "studentId": "aaaaaaaa-0000-4000-8000-000000000020",
+       "name": "Saad Khan",
+       "classLabel": "1st Year - FSc Pre-Engineering (Evening) - A",
+       "risk": "medium",
+       "detail": "Chemistry marks fell in consecutive assessments (44% → 39% → 30%)."
+      },
+      {
+       "studentId": "aaaaaaaa-0000-4000-8000-000000000015",
+       "name": "Fatima Butt",
+       "classLabel": "9th - Matric Science - A",
+       "risk": "medium",
+       "detail": "Chemistry marks fell in consecutive assessments (72% → 57% → 48%)."
+      },
+      {
+       "studentId": "aaaaaaaa-0000-4000-8000-000000000010",
+       "name": "Ahmed Malik",
+       "classLabel": "10th - Matric Computer Science - B",
+       "risk": "high",
+       "detail": "Chemistry marks fell in consecutive assessments (31% → 26% → 20%)."
+      },
+      {
+       "studentId": "aaaaaaaa-0000-4000-8000-000000000000",
+       "name": "[TEST] Muhammad Abdul Rehman Siddiqui Chaudhry",
+       "classLabel": "9th - Matric Science - A",
+       "risk": "high",
+       "detail": "Chemistry marks fell in consecutive assessments (24% → 18% → 12%)."
+      }
+     ]
+    },
+    {
+     "id": "attendance",
+     "category": "attendance",
+     "priority": "medium",
+     "title": "Contact parents of 4 students with attendance below 75%",
+     "detail": "Based on attendance marked in the last 90 days. Lowest: [TEST] Muhammad Abdul Rehman Siddiqui Chaudhry (60%).",
+     "count": 4,
+     "students": [
+      {
+       "studentId": "aaaaaaaa-0000-4000-8000-000000000000",
+       "name": "[TEST] Muhammad Abdul Rehman Siddiqui Chaudhry",
+       "classLabel": "9th - Matric Science - A",
+       "risk": "high",
+       "detail": "Attendance 60% · 16 absences"
+      },
+      {
+       "studentId": "aaaaaaaa-0000-4000-8000-000000000014",
+       "name": "Hamza Malik",
+       "classLabel": "1st Year - FSc Pre-Engineering (Evening) - A",
+       "risk": "medium",
+       "detail": "Attendance 60% · 16 absences"
+      },
+      {
+       "studentId": "aaaaaaaa-0000-4000-8000-000000000007",
+       "name": "Hira Butt",
+       "classLabel": "10th - Matric Computer Science - B",
+       "risk": "medium",
+       "detail": "Attendance 62.5% · 15 absences"
+      },
+      {
+       "studentId": "aaaaaaaa-0000-4000-8000-000000000021",
+       "name": "Maryam Raza",
+       "classLabel": "9th - Matric Science - A",
+       "risk": "medium",
+       "detail": "Attendance 70% · 12 absences"
+      }
+     ]
+    },
+    {
+     "id": "fee_risk",
+     "category": "fees",
+     "priority": "medium",
+     "title": "Send early fee reminders to 3 students",
+     "detail": "The AI fee forecast flags a high chance of late payment on their open bill (limited reliability).",
+     "count": 3,
+     "students": [
+      {
+       "studentId": "aaaaaaaa-0000-4000-8000-000000000001",
+       "name": "Bilal Raza",
+       "classLabel": "10th - Matric Computer Science - B",
+       "risk": "low",
+       "detail": "Rs 5,000 open"
+      },
+      {
+       "studentId": "aaaaaaaa-0000-4000-8000-000000000007",
+       "name": "Hira Butt",
+       "classLabel": "10th - Matric Computer Science - B",
+       "risk": "medium",
+       "detail": "Rs 5,000 open"
+      },
+      {
+       "studentId": "aaaaaaaa-0000-4000-8000-000000000013",
+       "name": "Bilal Raza",
+       "classLabel": "10th - Matric Computer Science - B",
+       "risk": "low",
+       "detail": "Rs 5,000 open"
+      }
+     ]
+    },
+    {
+     "id": "forecast",
+     "category": "academic",
+     "priority": "medium",
+     "title": "3 students are forecast to fall below 50%",
+     "detail": "Currently passing, but the AI forecast for their next assessment is below 50% (moderate reliability).",
+     "count": 3,
+     "students": [
+      {
+       "studentId": "aaaaaaaa-0000-4000-8000-000000000003",
+       "name": "Fatima Butt",
+       "classLabel": "9th - Matric Science - A",
+       "risk": "medium",
+       "detail": "Physics: about 44%"
+      },
+      {
+       "studentId": "aaaaaaaa-0000-4000-8000-000000000011",
+       "name": "Sana Butt",
+       "classLabel": "1st Year - FSc Pre-Engineering (Evening) - A",
+       "risk": "medium",
+       "detail": "Physics: about 44%"
+      },
+      {
+       "studentId": "aaaaaaaa-0000-4000-8000-000000000019",
+       "name": "Hira Butt",
+       "classLabel": "10th - Matric Computer Science - B",
+       "risk": "medium",
+       "detail": "Physics: about 44%"
+      }
+     ]
+    }
+   ],
+   "ai": {
+    "academic_forecast": {
+     "active": true,
+     "reliability": "moderate",
+     "records": 4782,
+     "summary": "Tested on past results, forecasts were typically within about 7 marks of the actual score. Forecasts are indicative and never replace actual results."
+    },
+    "fee_forecast": {
+     "active": true,
+     "reliability": "limited",
+     "records": 420,
+     "summary": "Tested on past bills, it correctly ranked a late payer above an on-time payer about 68 times in 100. Treat its flags as early-warning hints, not verdicts. Results are shown as risk bands; exact percentages are not shown because they are not calibrated."
+    }
+   },
+   "suggested_questions": [
+    "Which class has the lowest academic performance?",
+    "Which subject needs the most attention?",
+    "How many students are at high risk?",
+    "Which students have declining academic performance?",
+    "What is the current fee collection percentage?",
+    "Which students should teachers contact first?",
+    "Which students have low attendance?",
+    "How much fee is overdue?"
+   ],
+   "notes": []
+  }
  },
  "teacher": {
   "login": {
