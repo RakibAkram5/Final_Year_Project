@@ -4,7 +4,7 @@
  *
  *   node scripts/ai-live-check.js [path/to/page.png|.jpg]
  *
- * Reads HF_API_TOKEN (and optional HF_* overrides) from the environment or
+ * Reads AI_API_KEY (Groq) and GEMINI_API_KEY (plus the AI_ and GEMINI_ settings) from the environment or
  * from ../.env.local / .env.local. The token is never printed. Exits non-zero
  * if any check fails, so a passing run is real evidence that the AI works.
  */
@@ -14,14 +14,14 @@ const path = require('path');
 function loadEnvFile(file) {
   if (!fs.existsSync(file)) return;
   for (const line of fs.readFileSync(file, 'utf8').split(/\r?\n/)) {
-    const m = line.match(/^\s*(HF_[A-Z_]+|AI_[A-Z_]+)\s*=\s*(.*)\s*$/);
+    const m = line.match(/^\s*(GEMINI_[A-Z_]+|AI_[A-Z_]+)\s*=\s*(.*)\s*$/);
     if (m && !process.env[m[1]]) process.env[m[1]] = m[2].replace(/^["']|["']$/g, '');
   }
 }
 loadEnvFile(path.join(__dirname, '..', '..', '.env.local'));
 loadEnvFile(path.join(__dirname, '..', '.env.local'));
 
-const hf = require('../src/services/hfClient');
+const hf = require('../src/services/aiClient');
 const text = require('../src/services/aiTextService');
 const { generateItems } = require('../src/services/aiQuestionService');
 
@@ -50,7 +50,7 @@ const assert = (cond, msg) => { if (!cond) throw new Error(msg); };
 
 (async () => {
   if (!hf.isConfigured()) {
-    console.log('HF_API_TOKEN is not set (env or .env.local). Nothing was tested.');
+    console.log('No AI provider key is set (AI_API_KEY / GEMINI_API_KEY in env or .env.local). Nothing was tested.');
     process.exit(2);
   }
   console.log('Models:', JSON.stringify(hf.describe()));
@@ -65,6 +65,17 @@ const assert = (cond, msg) => { if (!cond) throw new Error(msg); };
       `dates=${s.dates.map((d) => d.date).join('|')} questions=${s.questions.length} dropped=${s.dropped}`;
   });
 
+  await check('Summarizer — Urdu notes stay in Urdu', async () => {
+    const urdu = 'ضیائی تالیف وہ عمل ہے جس میں سبز پودے سورج کی روشنی، پانی اور کاربن ڈائی آکسائیڈ سے گلوکوز بناتے ہیں۔ '
+      + 'یہ عمل پتوں کے کلوروپلاسٹ میں ہوتا ہے۔ کلوروفل سورج کی روشنی جذب کرتا ہے۔ اس عمل میں آکسیجن خارج ہوتی ہے۔ '
+      + 'جڑیں زمین سے پانی اور معدنیات جذب کرتی ہیں اور تنا انہیں پتوں تک پہنچاتا ہے۔';
+    const s = await text.summarize(urdu, { language: 'ur', fileName: 'urdu-notes.txt' });
+    const arabic = (str) => (str.match(/[؀-ۿ]/g) || []).length / Math.max(1, str.replace(/\s/g, '').length);
+    assert(arabic(s.short_summary) > 0.7, `short summary is not Urdu: "${s.short_summary.slice(0, 60)}"`);
+    assert(s.key_points.length >= 2, `only ${s.key_points.length} key points`);
+    return `model=${s.model} short="${s.short_summary.slice(0, 90)}" points=${s.key_points.length}`;
+  });
+
   await check('Smart Grader — OS example must not get zero', async () => {
     const g = await text.gradeAnswer({
       question: 'What is an operating system?',
@@ -75,7 +86,7 @@ const assert = (cond, msg) => { if (!cond) throw new Error(msg); };
     });
     assert(g.suggested_marks > 0, `got ${g.suggested_marks}/5`);
     return `marks=${g.suggested_marks}/5 verdict=${g.verdict} confidence=${g.confidence} ` +
-      `similarity=${g.similarity} manual=${g.manual_required} missing=${JSON.stringify(g.missing_concepts)}`;
+      `basis=${g.confidence_basis} manual=${g.manual_required} missing=${JSON.stringify(g.missing_concepts)}`;
   });
 
   await check('Smart Grader — wrong answer scores low', async () => {
@@ -100,7 +111,11 @@ const assert = (cond, msg) => { if (!cond) throw new Error(msg); };
     for (const q of by('mcq')) {
       assert(q.options.length === 4 && Number.isInteger(q.correctIndex), 'bad mcq');
     }
-    for (const q of by('long')) assert(Array.isArray(q.markingScheme) && q.markingScheme.length, 'no marking scheme');
+    for (const q of by('long')) {
+      assert(Array.isArray(q.markingScheme) && q.markingScheme.length, 'no marking scheme');
+      const total = q.markingScheme.reduce((a, p) => a + Number(p.marks || 0), 0);
+      assert(Math.abs(total - 5) < 0.01, `marking scheme adds up to ${total}, not 5`);
+    }
     return `produced=${JSON.stringify(report.produced)} dropped=${JSON.stringify(report.dropped)} ` +
       `grounded=${report.grounded_in_source} sample="${by('mcq')[0]?.text}"`;
   });

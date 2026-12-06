@@ -1,13 +1,16 @@
 /**
- * AI exam-question generation on the shared provider layer (hfClient).
+ * AI exam-question generation on the shared provider layer (aiClient).
  *
  * The teacher's settings (class, subject, chapters, difficulty, how many MCQs /
  * short / long questions and their marks) and optionally the text of an
  * uploaded PDF/DOCX/image go in; validated question *items* come out. The app
  * assembles the paper (sections, choices, totals) from them.
  *
- * Generation runs as three parallel requests (MCQ, short, long) so a full
- * paper fits inside the function time limit, then every item is validated:
+ * A long source is first reduced to its key content (verbatim extract), so
+ * each request fits the provider's per-minute token budget. The question
+ * types are then generated one after another, in batches of at most 10 items
+ * (5 long), and the router waits for the rate limit to reset or switches to
+ * Gemini. Every item is validated:
  *  - MCQ: exactly four distinct options, a valid correct index (never
  *    defaulted — an item without a trustworthy key is dropped) and an
  *    explanation;
@@ -17,18 +20,25 @@
  *  - with source material, the answer must be supported by the material's
  *    own words, or the item is dropped.
  * A shortfall triggers one top-up request; anything still missing is reported,
- * not invented.
+ * not invented. Grounding is checked against the full source, not the extract.
  */
-const hf = require('./hfClient');
-const { contentWords, groundedShare } = require('./aiTextService');
+const hf = require('./aiClient');
+const { contentWords, groundedShare, condense, maxDocumentChars, docTooLarge } = require('./aiTextService');
 
 const isConfigured = () => hf.isConfigured();
 const provider = () => hf.provider();
 
-const MAX_SOURCE_CHARS = 30000;
+const MAX_SOURCE_CHARS = 120000;
+/** A source above this many tokens is reduced to its key content first. */
+const SOURCE_PROMPT_TOKENS = 2600;
+/** Items per request, so prompt + reply stay inside Groq's per-request budget. */
+const BATCH = { mcq: 10, short: 10, long: 5 };
+/** Time the whole paper may take (the function limit is 300 s). */
+const GENERATION_DEADLINE_MS = 250000;
 const TYPES = ['mcq', 'short', 'long'];
 const DIFFICULTIES = ['Easy', 'Medium', 'Hard'];
-const GROUNDED = 0.55;
+/** Share of an answer's content words that must occur in the source. Long answers explain and connect facts, so they get more room. */
+const GROUNDED = { mcq: 0.55, short: 0.55, long: 0.4 };
 
 const norm = (t) => String(t || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
 const jaccard = (a, b) => {
@@ -94,7 +104,7 @@ function sanitizeItems(raw, type, { marks = 0, vocab = null, existing = [] } = {
     }
     if (vocab) {
       const evidence = type === 'mcq' ? `${clean.answer} ${clean.explanation}` : clean.answer;
-      if (groundedShare(evidence, vocab) < GROUNDED) { drop('not_in_source'); continue; }
+      if (groundedShare(evidence, vocab) < GROUNDED[type]) { drop('not_in_source'); continue; }
     }
     seen.push(text);
     items.push(clean);
@@ -132,23 +142,26 @@ function buildPrompt(type, count, config, avoid = []) {
       + 'Do not repeat or rephrase the same question.'
       + (avoid.length ? `\nDo NOT repeat any of these existing questions:\n${avoid.map((q) => `- ${q}`).join('\n')}` : '')
       + (source ? '\n\nSOURCE MATERIAL (from the teacher\'s uploaded document). Base every question, option, answer and '
-        + 'explanation ONLY on this material; use its own terms. If it cannot support that many questions, return fewer '
+        + 'explanation ONLY on this material; use its own terms and wording (model answers and marking points should reuse the sentences of the material and key terms). If it cannot support that many questions, return fewer '
         + `rather than inventing facts.\n<<<\n${source}\n>>>` : '') },
   ];
 }
 
 const validateItemsReply = (o) => (Array.isArray(o.items) ? [] : ['The JSON must have an "items" array.']);
 
-async function generateType(type, count, config, vocab, deadline, existing) {
+async function generateType(type, count, config, vocab, deadline, existing, used = new Set()) {
   const items = [];
   const dropped = {};
   const merge = (d) => { for (const [k, v] of Object.entries(d)) dropped[k] = (dropped[k] || 0) + v; };
   const marks = type === 'long' ? Number(config.marks?.long) || 0 : 0;
-  for (let round = 0; round < 2 && items.length < count; round += 1) {
-    if (round > 0 && deadline - Date.now() < 12000) break; // no time for a top-up
-    const want = count - items.length;
-    const reply = await hf.chatJson(buildPrompt(type, round ? want : count, config, [...existing, ...items.map((i) => i.text)].slice(-40)),
-      validateItemsReply, { temperature: 0.4, maxTokens: Math.min(6000, 400 + want * (type === 'long' ? 450 : 220)), deadline });
+  const rounds = Math.ceil(count / BATCH[type]) + 1; // one extra round to top up a shortfall
+  for (let round = 0; round < rounds && items.length < count; round += 1) {
+    if (round > 0 && deadline - Date.now() < 15000) break; // no time for another request
+    const want = Math.min(BATCH[type], count - items.length);
+    const meta = {};
+    const reply = await hf.chatJson(buildPrompt(type, want, config, [...existing, ...items.map((i) => i.text)].slice(-40)),
+      validateItemsReply, { temperature: 0.4, maxTokens: Math.min(6000, 400 + want * (type === 'long' ? 450 : 220)), deadline, meta });
+    if (meta.model) used.add(`${meta.provider}:${meta.model}`);
     const result = sanitizeItems(reply.items, type, { marks, vocab, existing: [...existing, ...items.map((i) => i.text)] });
     merge(result.dropped);
     items.push(...result.items.slice(0, want));
@@ -164,12 +177,28 @@ async function generateItems(config) {
   const counts = { mcq: Math.max(0, Math.min(60, Number(config.mcqCount) || 0)),
     short: Math.max(0, Math.min(60, Number(config.shortCount) || 0)),
     long: Math.max(0, Math.min(20, Number(config.longCount) || 0)) };
-  const source = String(config.sourceText || '').trim().slice(0, MAX_SOURCE_CHARS);
-  const vocab = source.length > 200 ? new Set(contentWords(source)) : null;
-  const deadline = Date.now() + 52000;
-  const settled = await Promise.allSettled(TYPES.map((type) => (counts[type]
-    ? generateType(type, counts[type], { ...config, sourceText: source }, vocab, deadline, [])
-    : Promise.resolve({ items: [], dropped: {} }))));
+  const full = String(config.sourceText || '').trim();
+  if (full.length > Math.min(MAX_SOURCE_CHARS, maxDocumentChars())) throw docTooLarge(full.length);
+  const vocab = full.length > 200 ? new Set(contentWords(full)) : null;
+  const deadline = Date.now() + GENERATION_DEADLINE_MS;
+  // Key content first: a long source would not fit the per-request budget.
+  const source = full && hf.estimateTokens(full) > SOURCE_PROMPT_TOKENS
+    ? await condense(full, { deadline: deadline - 60000 }) : full;
+  const used = new Set();
+  // One type after another (not in parallel): parallel requests would hit the
+  // free tier's tokens-per-minute limit together.
+  const settled = [];
+  const asked = [];
+  for (const type of TYPES) {
+    if (!counts[type]) { settled.push({ status: 'fulfilled', value: { items: [], dropped: {} } }); continue; }
+    try {
+      const value = await generateType(type, counts[type], { ...config, sourceText: source }, vocab, deadline, asked.slice(-40), used);
+      asked.push(...value.items.map((i) => i.text));
+      settled.push({ status: 'fulfilled', value });
+    } catch (reason) {
+      settled.push({ status: 'rejected', reason });
+    }
+  }
   const failures = settled.filter((s) => s.status === 'rejected');
   if (failures.length === TYPES.length || (failures.length && settled.every((s) => s.status === 'rejected' || !s.value.items.length))) {
     throw failures[0].reason;
@@ -195,7 +224,8 @@ async function generateItems(config) {
     }
     final.push(item);
   }
-  return { items: final, report: { requested: counts, produced, dropped, failed_types: failedTypes, grounded_in_source: Boolean(vocab) } };
+  return { items: final, report: { requested: counts, produced, dropped, failed_types: failedTypes, grounded_in_source: Boolean(vocab), source_condensed: source !== full,
+    models: [...used] } };
 }
 
 module.exports = { isConfigured, provider, generateItems, sanitizeItems, buildPrompt, balanceScheme, MAX_SOURCE_CHARS };

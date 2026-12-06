@@ -180,6 +180,7 @@ class ApiClient {
       throw ApiException(
         'The API request timed out. Check that the TaleemPlus backend is '
         'running at $baseUrl and try again.',
+        code: 'TIMEOUT',
       );
     } on http.ClientException catch (e) {
       throw ApiException(

@@ -1,8 +1,8 @@
 /**
  * AI pipelines for study notes and answer grading, on the shared provider
- * layer (hfClient). Three pipelines:
+ * layer (aiClient). Three pipelines:
  *
- *   OCR        image / scanned page → transcription by the vision model
+ *   OCR        image / scanned page → transcription by Gemini image input
  *   Summarize  cleaned document text → title, short + detailed summary,
  *              key points, exam notes, definitions, dates, questions
  *   Grade      question + expected answer + student answer → rubric-based
@@ -15,13 +15,25 @@
  *    supported by the document's own words (vocabulary overlap) and every
  *    date must occur verbatim in the document — unsupported items are dropped
  *    and counted;
- *  - a grade is only a *suggestion*: the model's marks are cross-checked with
- *    embedding similarity, the confidence says how far they agree, and the
- *    client requires teacher approval (and manual marks on low confidence).
+ *  - a grade is only a *suggestion*: its confidence says what it rests on (one
+ *    AI model, or two independent models that agree), and the client requires
+ *    teacher approval (and manual marks on low confidence).
  */
-const hf = require('./hfClient');
+const hf = require('./aiClient');
 
-const MAX_TEXT = 60000;
+/**
+ * Largest document accepted, in characters (about 40 pages of notes). With
+ * Groq alone (8,000 tokens per minute on the free tier) a long document has
+ * to be read in sequential chunks, so the cap is lower.
+ */
+const maxDocumentChars = () => Number(process.env.AI_MAX_DOC_CHARS)
+  || (hf.providerByName('gemini') ? 120000 : 45000);
+const docTooLarge = (chars) => hf.aiError(
+  `Document too large (${chars.toLocaleString('en-US')} characters). Please upload at most about `
+  + `${Math.round(maxDocumentChars() / 3000)} pages (${maxDocumentChars().toLocaleString('en-US')} characters) or split it into parts.`,
+  413, 'DOCUMENT_TOO_LARGE');
+/** Tokens a summary reply may use. */
+const SUMMARY_OUTPUT_TOKENS = 3500;
 const STOP = new Set(('a an the and or but if of to in on at by for with from as is are was were be been being it its this that these those '
   + 'he she they them his her their we you your i me my our not no do does did can could will would shall should may might must '
   + 'has have had than then so such into about over under also which who whom what when where why how all any each more most other '
@@ -44,6 +56,93 @@ const GROUNDED = 0.6;
 
 function splitSentences(text) {
   return String(text || '').split(/(?<=[.!?۔؟])\s+|\n+/u).map((s) => s.trim()).filter(Boolean);
+}
+
+// ---------------------------------------------------------------------------
+// Long documents: key-content extraction in chunks
+// ---------------------------------------------------------------------------
+
+/** Time a summary may take (the function limit is 300 s). */
+const SUMMARY_DEADLINE_MS = 240000;
+/** A chunk sent for key-content extraction stays under this many tokens. */
+const CHUNK_TOKENS = 4200;
+const EXTRACT_OUTPUT_TOKENS = 1400;
+
+/**
+ * True when the text (plus `extraTokens` of prompt and reply) cannot go to the
+ * fast provider in one request. With only one provider configured, its own
+ * limit is used.
+ */
+function needsCondensing(text, extraTokens = 0) {
+  const fast = hf.providerByName('groq');
+  const limit = fast ? fast.maxRequestTokens() : hf.maxRequestTokens();
+  return hf.estimateTokens(text) + extraTokens > limit;
+}
+
+/** Splits text into pieces of at most `maxTokens`, on paragraph, then line, then sentence boundaries. */
+function splitByTokens(text, maxTokens) {
+  const parts = [];
+  let current = '';
+  const push = () => { if (current.trim()) parts.push(current.trim()); current = ''; };
+  const units = String(text).split(/\n\s*\n/);
+  for (const unit of units) {
+    const pieces = hf.estimateTokens(unit) > maxTokens
+      ? unit.split(/\n|(?<=[.!?۔؟])\s+/u) : [unit];
+    for (const piece of pieces) {
+      if (hf.estimateTokens(current) + hf.estimateTokens(piece) > maxTokens) push();
+      if (hf.estimateTokens(piece) > maxTokens) {
+        // A single enormous line: hard-cut by characters.
+        const step = Math.max(500, Math.floor(piece.length * (maxTokens / hf.estimateTokens(piece))));
+        for (let i = 0; i < piece.length; i += step) parts.push(piece.slice(i, i + step));
+        continue;
+      }
+      current += (current ? '\n\n' : '') + piece;
+    }
+  }
+  push();
+  return parts;
+}
+
+const extractPrompt = (part, index, total) => [
+  { role: 'system', content: 'You extract the key content of one part of a study document, for a later summary. '
+    + 'Copy the important sentences, definitions, dates, names, numbers and list items VERBATIM from the text '
+    + '(fix only obvious OCR spelling errors). Do not explain, do not add anything that is not in the text, '
+    + 'keep the original language. Output plain text lines only.' },
+  { role: 'user', content: `Part ${index + 1} of ${total}:\n<<<\n${part}\n>>>\n\n`
+    + 'Return the key content of this part as plain lines (about a third of its length at most).' },
+];
+
+/**
+ * Reduces a long document to its key content, verbatim. Uses one request
+ * when a provider (Gemini) accepts the whole document. Otherwise it reads
+ * Groq-sized chunks one after another, and the router waits for the rate
+ * limit to reset between chunks. The result is still checked against the
+ * full document by the caller.
+ */
+async function condense(text, { deadline = Date.now() + SUMMARY_DEADLINE_MS, whole: tryWhole = true } = {}) {
+  const whole = hf.estimateTokens(text) + EXTRACT_OUTPUT_TOKENS * 3 + 300;
+  const big = hf.providerByName('gemini');
+  if (big && tryWhole && whole <= big.maxRequestTokens()) {
+    try {
+      const out = await hf.chat(extractPrompt(text, 0, 1),
+        { temperature: 0, maxTokens: EXTRACT_OUTPUT_TOKENS * 3, deadline, only: 'gemini' });
+      if (out.trim()) return out.trim();
+    } catch (error) {
+      if (!['AI_RATE_LIMITED', 'AI_TIMEOUT', 'AI_UNAVAILABLE', 'AI_ERROR', 'AI_EMPTY', 'AI_QUOTA'].includes(error.code)) throw error;
+      // Gemini is unavailable: fall through to chunked reading on Groq.
+    }
+  }
+  const parts = splitByTokens(text, CHUNK_TOKENS);
+  const extracts = [];
+  for (let i = 0; i < parts.length; i += 1) {
+    if (deadline - Date.now() < 20000) throw hf.timeoutError();
+    extracts.push((await hf.chat(extractPrompt(parts[i], i, parts.length),
+      { temperature: 0, maxTokens: EXTRACT_OUTPUT_TOKENS, deadline })).trim());
+  }
+  const joined = extracts.filter(Boolean).join('\n\n');
+  // Still too long for one summary request: reduce the extract once more.
+  return needsCondensing(joined, SUMMARY_OUTPUT_TOKENS + 900) && deadline - Date.now() > 60000
+    ? condense(joined, { deadline, whole: tryWhole }) : joined;
 }
 
 // ---------------------------------------------------------------------------
@@ -153,19 +252,20 @@ const normalizeForMatch = (s) => String(s || '').toLowerCase().replace(/[\s,.-]+
 async function summarize(text, { language = 'auto', fileName = '' } = {}) {
   const cleaned = cleanText(text);
   if (!readability(cleaned).readable) throw unreadableError();
-  const truncated = cleaned.length > MAX_TEXT;
-  const source = cleaned.slice(0, MAX_TEXT);
-  const vocab = new Set(contentWords(source));
-  const sourceNorm = normalizeForMatch(source);
+  if (cleaned.length > maxDocumentChars()) throw docTooLarge(cleaned.length);
+  const deadline = Date.now() + SUMMARY_DEADLINE_MS;
+  // Grounding is always checked against the full document.
+  const vocab = new Set(contentWords(cleaned));
+  const sourceNorm = normalizeForMatch(cleaned);
   const lang = language === 'ur' ? 'Urdu' : language === 'en' ? 'English' : 'the same language as the document';
-
-  const parsed = await hf.chatJson([
+  const used = {};
+  const ask = (src, extra = {}) => hf.chatJson([
     { role: 'system', content: 'You are a careful study assistant for school and college students in Pakistan. '
       + 'You summarise the given document using ONLY information stated in it. Never add outside knowledge, '
       + 'examples, numbers or dates that are not in the document. The text may come from OCR: silently fix obvious '
       + 'OCR spelling errors, but never guess missing words, and skip fragments you cannot understand. '
       + 'Reply with one strict JSON object only.' },
-    { role: 'user', content: `Document${fileName ? ` "${fileName}"` : ''}:\n<<<\n${source}\n>>>\n\n`
+    { role: 'user', content: `Document${fileName ? ` "${fileName}"` : ''}:\n<<<\n${src}\n>>>\n\n`
       + `Write in ${lang}. Return exactly this JSON shape:\n`
       + '{"title":"a short descriptive title of the document",'
       + '"short_summary":"2-3 sentences",'
@@ -177,7 +277,31 @@ async function summarize(text, { language = 'auto', fileName = '' } = {}) {
       + '"questions":[{"question":"a likely exam question","answer":"its answer from the document"}]}\n'
       + 'Use an empty array when the document has no definitions or no dates. Give 3-6 questions. '
       + 'If the document is a schedule, calendar or timetable, list every dated entry in "dates".' },
-  ], validateSummary, { temperature: 0.1, maxTokens: 3500 });
+  ], validateSummary,
+  { temperature: 0.1, maxTokens: SUMMARY_OUTPUT_TOKENS, meta: used, deadline, ...extra });
+
+  // Short documents: one request (Groq, Gemini as fallback). Long documents:
+  // Gemini reads the whole text in one request when it can; otherwise the key
+  // content is extracted in chunks first and the summary is written from it.
+  let parsed = null;
+  let condensed = null;
+  if (!needsCondensing(cleaned, SUMMARY_OUTPUT_TOKENS + 900)) {
+    parsed = await ask(cleaned);
+  } else {
+    const gemini = hf.providerByName('gemini');
+    const geminiFits = Boolean(gemini) && hf.estimateTokens(cleaned) + SUMMARY_OUTPUT_TOKENS + 900 <= gemini.maxRequestTokens();
+    if (geminiFits) {
+      try {
+        parsed = await ask(cleaned, { only: 'gemini' });
+      } catch (error) {
+        if (!['AI_RATE_LIMITED', 'AI_TIMEOUT', 'AI_UNAVAILABLE', 'AI_ERROR', 'AI_EMPTY', 'AI_QUOTA'].includes(error.code)) throw error;
+      }
+    }
+    if (!parsed) {
+      condensed = await condense(cleaned, { deadline, whole: !geminiFits });
+      parsed = await ask(condensed);
+    }
+  }
 
   let dropped = 0;
   const grounded = (s, share = GROUNDED) => {
@@ -220,10 +344,11 @@ async function summarize(text, { language = 'auto', fileName = '' } = {}) {
     summary: shortSummary,
     revision_questions: questions,
     dropped,
-    provider: hf.provider(),
-    model: hf.chatModel(),
-    source_chars: source.length,
-    truncated,
+    provider: used.provider || hf.provider(),
+    model: used.model || hf.chatModel(),
+    source_chars: cleaned.length,
+    condensed: Boolean(condensed),
+    truncated: false,
   };
 }
 
@@ -231,15 +356,19 @@ async function summarize(text, { language = 'auto', fileName = '' } = {}) {
 // Semantic grading
 // ---------------------------------------------------------------------------
 
-// Similarity → score mapping for the cross-check. Not learned from labelled
-// grades (none exist yet), which is why it only sets the confidence; the
-// marks come from the rubric evaluation and the teacher decides.
-const SIM_FLOOR = 0.25;
-const SIM_FULL = 0.8;
 const VERDICTS = new Set(['correct', 'partially_correct', 'incorrect', 'irrelevant']);
 
 const roundHalf = (v) => Math.round(v * 2) / 2;
-const simScore = (s) => Math.max(0, Math.min(1, (s - SIM_FLOOR) / (SIM_FULL - SIM_FLOOR)));
+
+/**
+ * Independent cross-check by the second provider (a different model family).
+ * It is optional because it doubles the requests on free-tier quotas. Turn it
+ * on with AI_GRADE_CROSSCHECK=on.
+ */
+const crossCheckProvider = (primary) => {
+  if (String(process.env.AI_GRADE_CROSSCHECK || '').toLowerCase() !== 'on') return null;
+  return hf.chatProviders().find((p) => p.name !== primary) || null;
+};
 
 function keywordCoverage(answer, keywords) {
   const words = new Set(contentWords(answer));
@@ -250,9 +379,16 @@ function keywordCoverage(answer, keywords) {
 
 /**
  * Semantic evaluation of one answer against the expected answer / rubric.
+ *
+ * Confidence is labelled by what it rests on (`confidence_basis`):
+ *  - 'two-models'   the second provider graded the answer independently;
+ *                   high when both agree within 20% of the marks, medium
+ *                   within 40%, otherwise low (teacher grades manually);
+ *  - 'single-model' one AI model only, no independent cross-check: never
+ *                   "high", so the teacher reviews every grade.
  * @returns {{suggested_marks, max_marks, verdict, correct_concepts, missing_concepts, incorrect_points,
- *            feedback, reasoning, similarity, keyword_coverage, matched_keywords, missing_keywords,
- *            confidence, needs_review, manual_required, review_reasons, method, model}}
+ *            feedback, reasoning, keyword_coverage, matched_keywords, missing_keywords, cross_check,
+ *            confidence, confidence_basis, needs_review, manual_required, review_reasons, method, model}}
  */
 async function gradeAnswer({ question = '', answerKey = '', keywords = [], maxMarks, studentAnswer = '' }) {
   const max = Number(maxMarks);
@@ -260,16 +396,17 @@ async function gradeAnswer({ question = '', answerKey = '', keywords = [], maxMa
   const key = String(answerKey || '').trim() || keywords.join(', ');
   const { kws, matched, coverage } = keywordCoverage(answer, keywords);
   const base = { max_marks: max, keyword_coverage: coverage === null ? null : Math.round(coverage * 100) / 100,
-    matched_keywords: matched, missing_keywords: kws.filter((k) => !matched.includes(k)), method: 'semantic', model: hf.chatModel() };
+    matched_keywords: matched, missing_keywords: kws.filter((k) => !matched.includes(k)), method: 'semantic',
+    model: hf.chatModel(), similarity: null, cross_check: null };
 
   if (contentWords(answer).length < 3) {
     return { ...base, suggested_marks: 0, verdict: 'irrelevant', correct_concepts: [], missing_concepts: [], incorrect_points: [],
-      similarity: null, confidence: 'low', needs_review: true, manual_required: true,
+      confidence: 'low', confidence_basis: 'rule', needs_review: true, manual_required: true,
       review_reasons: ['Very little text was read from this answer — check the scan and grade it manually.'],
       feedback: 'The answer is blank or could not be read.', reasoning: '' };
   }
 
-  const deadline = Date.now() + 26000;
+  const deadline = Date.now() + 45000;
   const validate = (o) => {
     const p = [];
     if (typeof o.awarded_marks !== 'number' || !Number.isFinite(o.awarded_marks) || o.awarded_marks < 0 || o.awarded_marks > max) {
@@ -279,35 +416,45 @@ async function gradeAnswer({ question = '', answerKey = '', keywords = [], maxMa
     if (typeof o.feedback !== 'string' || !o.feedback.trim()) p.push('"feedback" must be a non-empty string.');
     return p;
   };
-  const [evaluation, sim] = await Promise.all([
-    hf.chatJson([
-      { role: 'system', content: 'You are a fair, experienced school examiner. Judge the MEANING of the student\'s answer '
-        + 'against the expected answer, not the exact words: a correct idea expressed in different words earns the marks; '
-        + 'partially correct answers earn partial marks; irrelevant or wrong statements earn none. Ignore spelling and '
-        + 'grammar mistakes caused by handwriting or OCR. Reply with one strict JSON object only.' },
-      { role: 'user', content: `Question: ${question || '(not given)'}\nMaximum marks: ${max}\n`
-        + `Expected answer / marking points: ${key}\n${kws.length ? `Key concepts: ${kws.join(', ')}\n` : ''}`
-        + `Student answer:\n<<<\n${answer.slice(0, 4000)}\n>>>\n\n`
-        + 'Return {"awarded_marks":number (multiples of 0.5),"verdict":"correct|partially_correct|incorrect|irrelevant",'
-        + '"correct_concepts":["concepts from the expected answer the student expressed, in any wording"],'
-        + '"missing_concepts":["expected concepts not present"],"incorrect_points":["wrong statements, if any"],'
-        + '"reasoning":"one or two sentences on why these marks","feedback":"2-3 sentences of advice to the student"}' },
-    ], validate, { temperature: 0, maxTokens: 700, deadline }),
-    // The cross-check is optional: if it fails the grade stands with lower confidence.
-    hf.hasHuggingFace() ? hf.similarity(answer, [key], { deadline }).then((v) => v[0]).catch(() => null) : Promise.resolve(null),
-  ]);
-
+  const messages = [
+    { role: 'system', content: 'You are a fair, experienced school examiner. Judge the MEANING of the student\'s answer '
+      + 'against the expected answer, not the exact words: a correct idea expressed in different words earns the marks; '
+      + 'partially correct answers earn partial marks; irrelevant or wrong statements earn none. Ignore spelling and '
+      + 'grammar mistakes caused by handwriting or OCR. Reply with one strict JSON object only.' },
+    { role: 'user', content: `Question: ${question || '(not given)'}\nMaximum marks: ${max}\n`
+      + `Expected answer / marking points: ${key}\n${kws.length ? `Key concepts: ${kws.join(', ')}\n` : ''}`
+      + `Student answer:\n<<<\n${answer.slice(0, 4000)}\n>>>\n\n`
+      + 'Return {"awarded_marks":number (multiples of 0.5),"verdict":"correct|partially_correct|incorrect|irrelevant",'
+      + '"correct_concepts":["concepts from the expected answer the student expressed, in any wording"],'
+      + '"missing_concepts":["expected concepts not present"],"incorrect_points":["wrong statements, if any"],'
+      + '"reasoning":"one or two sentences on why these marks","feedback":"2-3 sentences of advice to the student"}' },
+  ];
+  const used = {};
+  const evaluation = await hf.chatJson(messages, validate, { temperature: 0, maxTokens: 900, deadline, meta: used });
   const marks = Math.min(max, Math.max(0, roundHalf(evaluation.awarded_marks)));
-  const llmScore = max > 0 ? marks / max : 0;
+
   const reasons = [];
   let confidence;
-  if (sim === null) {
+  let basis = 'single-model';
+  let crossCheck = null;
+  const second = crossCheckProvider(used.provider);
+  if (second) {
+    try {
+      const other = {};
+      const ev2 = await hf.chatJson(messages, validate, { temperature: 0, maxTokens: 900, deadline, meta: other, only: second.name });
+      const marks2 = Math.min(max, Math.max(0, roundHalf(ev2.awarded_marks)));
+      crossCheck = { provider: other.provider, model: other.model, marks: marks2, verdict: ev2.verdict };
+      basis = 'two-models';
+      const gap = max > 0 ? Math.abs(marks - marks2) / max : 0;
+      confidence = gap <= 0.2 ? 'high' : gap <= 0.4 ? 'medium' : 'low';
+      if (confidence !== 'high') reasons.push(`A second AI model gave ${marks2}/${max} — check this answer carefully.`);
+    } catch (_) {
+      // The cross-check is optional: without it the grade has one source only.
+    }
+  }
+  if (!confidence) {
     confidence = 'medium';
-    reasons.push('The meaning cross-check was unavailable, so this grade has one source only.');
-  } else {
-    const gap = Math.abs(llmScore - simScore(sim));
-    confidence = gap <= 0.3 ? 'high' : gap <= 0.5 ? 'medium' : 'low';
-    if (confidence !== 'high') reasons.push('The AI evaluation and the meaning-similarity check disagree — check this answer carefully.');
+    reasons.push('Graded by one AI model without an independent cross-check — review before approving.');
   }
   if (evaluation.verdict === 'partially_correct' && confidence === 'high') confidence = 'medium';
   if (evaluation.verdict === 'partially_correct') reasons.push('Partially correct — confirm the partial marks.');
@@ -319,6 +466,7 @@ async function gradeAnswer({ question = '', answerKey = '', keywords = [], maxMa
   }
   return {
     ...base,
+    model: used.model || base.model,
     suggested_marks: marks,
     verdict: evaluation.verdict,
     correct_concepts: strings(evaluation.correct_concepts, 10),
@@ -326,12 +474,16 @@ async function gradeAnswer({ question = '', answerKey = '', keywords = [], maxMa
     incorrect_points: strings(evaluation.incorrect_points, 6),
     reasoning: typeof evaluation.reasoning === 'string' ? evaluation.reasoning.trim().slice(0, 600) : '',
     feedback: evaluation.feedback.trim().slice(0, 800),
-    similarity: sim === null ? null : Math.round(sim * 1000) / 1000,
+    cross_check: crossCheck,
     confidence,
+    confidence_basis: basis,
     needs_review: confidence !== 'high' || reasons.length > 0,
     manual_required: confidence === 'low',
     review_reasons: reasons,
   };
 }
 
-module.exports = { summarize, gradeAnswer, ocrImage, cleanText, readability, contentWords, groundedShare, splitSentences };
+module.exports = {
+  summarize, gradeAnswer, ocrImage, condense, needsCondensing, maxDocumentChars, docTooLarge, splitByTokens,
+  cleanText, readability, contentWords, groundedShare, splitSentences,
+};

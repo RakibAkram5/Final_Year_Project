@@ -75,7 +75,7 @@ app.set('trust proxy', 1);
 app.use(helmet());
 app.use(cors(corsOptions));
 app.options('*', cors(corsOptions));
-app.use(express.json({ limit: '1500kb' }));
+app.use(express.json({ limit: '2mb' }));
 // Production logs omit query strings (they can carry e-mails, e.g.
 // /auth/security-question?email=) and keep one compact line per request.
 morgan.token('path', (req) => (req.originalUrl || req.url || '').split('?')[0]);

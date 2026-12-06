@@ -435,7 +435,7 @@ void main() {
       expect(find.text('Semantic AI evaluation'), findsOneWidget);
       expect(find.text('Mentions sunlight but not oxygen.'), findsOneWidget);
       expect(find.text('EXPECTED ANSWER'), findsOneWidget);
-      expect(find.text('Confidence: low'), findsOneWidget);
+      expect(find.text('Confidence: low · single AI model, not cross-checked'), findsOneWidget);
       expect(find.text('The answer only partly matches the answer key.'),
           findsOneWidget);
 
@@ -596,5 +596,14 @@ void main() {
           remoteItems: const [item]);
       expect(mixed.quiz!.questions, hasLength(2));
     });
+  });
+
+  test('timeouts and oversized documents get friendly messages', () {
+    expect(AiTextService.friendlyError('AI_TIMEOUT', 'x'),
+        'Request timed out, please try again.');
+    expect(AiTextService.friendlyError('TIMEOUT', 'x'),
+        'Request timed out, please try again.');
+    expect(AiTextService.friendlyError('DOCUMENT_TOO_LARGE', 'x'),
+        startsWith('Document too large'));
   });
 }

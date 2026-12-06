@@ -1,5 +1,5 @@
 /**
- * /api/v2/ai — AI text tools on the shared provider layer (hfClient).
+ * /api/v2/ai — AI text tools on the shared provider layer (aiClient).
  *
  *   GET  /ai/status     which AI capabilities and models this server has (no secrets)
  *   POST /ai/ocr        text of one image / scanned page (vision model)
@@ -12,7 +12,7 @@
  * can say what happened instead of showing an invented result.
  */
 const { z } = require('zod');
-const hf = require('../services/hfClient');
+const hf = require('../services/aiClient');
 const aiQuestionService = require('../services/aiQuestionService');
 const aiText = require('../services/aiTextService');
 
@@ -30,9 +30,11 @@ const sendAiError = (res, next, err) => {
 const status = (req, res) => res.json({ success: true, data: {
   summarize: hf.isConfigured(),
   grade: hf.isConfigured(),
-  semantic_similarity: hf.hasHuggingFace(),
-  ocr: hf.hasHuggingFace(),
+  semantic_similarity: false, // removed (needed paid Hugging Face credits); kept for older apps
+  grade_cross_check: String(process.env.AI_GRADE_CROSSCHECK || '').toLowerCase() === 'on' && hf.chatProviders().length > 1,
+  ocr: hf.hasVision(),
   generate: aiQuestionService.isConfigured(),
+  max_document_chars: hf.isConfigured() ? aiText.maxDocumentChars() : null,
   ...hf.describe(),
 } });
 
@@ -44,7 +46,7 @@ const ocrBody = z.object({
 
 const ocr = async (req, res, next) => {
   try {
-    if (!hf.hasHuggingFace()) return notConfigured(res, 'AI text recognition');
+    if (!hf.hasVision()) return notConfigured(res, 'AI text recognition');
     const body = ocrBody.safeParse(req.body || {});
     if (!body.success) return res.status(400).json({ success: false, message: body.error.issues[0].message });
     return res.json({ success: true, data: await aiText.ocrImage(body.data.image) });
@@ -54,7 +56,7 @@ const ocr = async (req, res, next) => {
 };
 
 const summarizeBody = z.object({
-  text: z.string().trim().min(40, 'Provide at least a few sentences of text.').max(120000),
+  text: z.string().trim().min(40, 'Provide at least a few sentences of text.').max(400000),
   language: z.enum(['auto', 'en', 'ur']).default('auto'),
   fileName: z.string().trim().max(200).optional(),
 });

@@ -127,7 +127,9 @@ class AiSummarizerScreenState extends State<AiSummarizerScreen> {
     if (doc == null) return;
     setState(() {
       _isProcessing = true;
-      _status = 'Summarizing with AI…';
+      _status = doc.text.length > 12000
+          ? 'Summarizing a long document with AI — this can take a minute or two…'
+          : 'Summarizing with AI…';
       _aiError = null;
       _fallbackReason = null;
     });
