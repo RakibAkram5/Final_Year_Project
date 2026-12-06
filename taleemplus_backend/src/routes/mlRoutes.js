@@ -1,6 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const controller = require('../controllers/mlController');
+const insights = require('../controllers/insightsController');
 const { authenticateToken } = require('../middleware/authMiddleware');
 const { authorizeRoles } = require('../middleware/roleMiddleware');
 
@@ -17,6 +18,12 @@ const limitTraining = (req, res, next) => {
   trainingAttempts.set(req.user.id, recent);
   next();
 };
+// Admin-facing insights (plain-language, record-backed). Technical model
+// diagnostics stay on /status, /metrics, /history and /analytics below.
+router.get('/insights', insights.dashboard);
+router.get('/insights/students', insights.students);
+router.get('/insights/students/:studentId', insights.student);
+router.post('/insights/ask', insights.ask);
 router.get('/status', controller.status);
 router.get('/dashboard', controller.dashboard);
 router.get('/analytics', controller.analytics);
