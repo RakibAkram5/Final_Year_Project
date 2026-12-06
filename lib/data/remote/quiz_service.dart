@@ -63,9 +63,14 @@ class QuizService {
     required int mcqCount,
     required int shortCount,
     required int longCount,
+    String? sourceText,
   }) async {
     try {
       final res = await _api.post('/quizzes/ai-generate', {
+        if (sourceText != null && sourceText.trim().isNotEmpty)
+          'sourceText': sourceText.length > 12000
+              ? sourceText.substring(0, 12000)
+              : sourceText,
         'subject': subject,
         'classLabel': classLabel,
         'chapters': chapters,

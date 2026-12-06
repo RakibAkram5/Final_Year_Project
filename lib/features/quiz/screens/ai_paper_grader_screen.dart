@@ -1,6 +1,4 @@
-import 'dart:io';
 import 'package:flutter/material.dart';
-import 'package:google_mlkit_text_recognition/google_mlkit_text_recognition.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:provider/provider.dart';
 import '../../../core/theme/app_colors.dart';
@@ -8,23 +6,36 @@ import '../../../core/theme/theme_extensions.dart';
 import '../../../data/models/quiz_model.dart';
 import '../../../data/models/test_mark_model.dart';
 import '../../../data/models/class_entity.dart';
+import '../../../data/remote/ai_text_service.dart';
+import '../../ocr/services/document_text_extractor.dart';
+import '../../../logic/offline_study_tools.dart';
 import '../../../logic/quiz_provider.dart';
 import '../../../logic/class_provider.dart';
 import '../../../logic/session_provider.dart';
-import '../../../logic/tfidf_grader.dart';
 import '../../../widgets/gradient_background.dart';
 import '../../../widgets/responsive/responsive_row.dart';
 import '../../../widgets/app_widgets.dart';
 
+/// Grades short/long answers from a scanned answer sheet.
+///
+/// OCR runs on every platform through [DocumentTextExtractor] (ML Kit on
+/// Android, Tesseract.js on web). Each answer is compared with the teacher's
+/// answer key by the server's Hugging Face model when enabled (semantic
+/// similarity + feedback), otherwise by an offline keyword match that is
+/// labelled as such. Every score is a suggestion: the teacher reviews and
+/// approves each one, and confirms before the marks are published.
 class AiPaperGraderScreen extends StatefulWidget {
   final QuizModel quiz;
-  const AiPaperGraderScreen({super.key, required this.quiz});
+  final DocumentTextExtractor? extractor;
+  final AiTextService? ai;
+  const AiPaperGraderScreen(
+      {super.key, required this.quiz, this.extractor, this.ai});
 
   @override
-  State<AiPaperGraderScreen> createState() => _AiPaperGraderScreenState();
+  State<AiPaperGraderScreen> createState() => AiPaperGraderScreenState();
 }
 
-class _AiPaperGraderScreenState extends State<AiPaperGraderScreen> {
+class AiPaperGraderScreenState extends State<AiPaperGraderScreen> {
   String? _selectedStudentId;
   String? _selectedStudentName;
   bool _isProcessing = false;
@@ -32,13 +43,27 @@ class _AiPaperGraderScreenState extends State<AiPaperGraderScreen> {
   // Grading state
   final Map<String, double> _suggestedMarks = {}; // questionId: suggestedScore
   final Map<String, String> _extractedText = {}; // questionId: text
+  final Map<String, GradeSuggestion> _suggestions = {}; // AI/offline detail
+  final Set<String> _approved = {}; // questions the teacher has approved
   late List<QuizQuestion> _questions;
+  late final DocumentTextExtractor _extractor =
+      widget.extractor ?? DocumentTextExtractor();
+  late final AiTextService _ai = widget.ai ?? AiTextService();
 
   @override
   void initState() {
     super.initState();
     _questions = List.of(widget.quiz.questions);
   }
+
+  @override
+  void dispose() {
+    if (widget.extractor == null) _extractor.dispose();
+    super.dispose();
+  }
+
+  bool get _allApproved =>
+      _suggestedMarks.keys.every((id) => _approved.contains(id));
 
   @override
   Widget build(BuildContext context) {
@@ -115,6 +140,8 @@ class _AiPaperGraderScreenState extends State<AiPaperGraderScreen> {
                     _selectedStudentName = cls.studentNames[val];
                     _suggestedMarks.clear();
                     _extractedText.clear();
+                    _suggestions.clear();
+                    _approved.clear();
                   });
                 },
               ),
@@ -180,11 +207,16 @@ class _AiPaperGraderScreenState extends State<AiPaperGraderScreen> {
             children: [
               Expanded(
                 child: Text(
-                    q.gradingKeywords.isEmpty
-                        ? "No grading keywords set — will always score 0."
-                        : "Keywords: ${q.gradingKeywords.join(', ')}",
+                    [
+                      if ((q.answerText ?? '').trim().isNotEmpty)
+                        "Answer key: ${q.answerText!.trim()}",
+                      if (q.gradingKeywords.isNotEmpty)
+                        "Keywords: ${q.gradingKeywords.join(', ')}",
+                    ].join('\n').ifEmpty(
+                        "No answer key or grading keywords set — add keywords to grade this question."),
                     style: TextStyle(
-                        color: q.gradingKeywords.isEmpty
+                        color: q.gradingKeywords.isEmpty &&
+                                (q.answerText ?? '').trim().isEmpty
                             ? AppColors.danger
                             : context.appColors.textMuted,
                         fontSize: 11,
@@ -213,7 +245,7 @@ class _AiPaperGraderScreenState extends State<AiPaperGraderScreen> {
                   label: hasResult ? "RE-SCAN PAPER" : "SCAN ANSWER SHEET",
                   icon: Icons.camera_alt_rounded,
                   loading: _isProcessing,
-                  onPressed: () => _pickAndGrade(q),
+                  onPressed: () => _chooseSource(q),
                 ),
               ),
               const SizedBox(width: 10),
@@ -241,6 +273,8 @@ class _AiPaperGraderScreenState extends State<AiPaperGraderScreen> {
   Widget _resultPreview(QuizQuestion q) {
     final score = _suggestedMarks[q.id] ?? 0;
     final text = _extractedText[q.id] ?? '';
+    final s = _suggestions[q.id];
+    final approved = _approved.contains(q.id);
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -277,6 +311,54 @@ class _AiPaperGraderScreenState extends State<AiPaperGraderScreen> {
                       fontSize: 16)),
             ),
           ],
+        ),
+        if (s != null) ...[
+          const SizedBox(height: 8),
+          Text(
+              s.method == 'semantic'
+                  ? 'Semantic AI evaluation (Hugging Face) · confidence: ${s.confidence}'
+                  : 'Offline keyword match (not semantic) · confidence: ${s.confidence}',
+              style: TextStyle(
+                  color: context.appColors.textMuted,
+                  fontSize: 11,
+                  fontStyle: FontStyle.italic)),
+          if (s.feedback.isNotEmpty) ...[
+            const SizedBox(height: 6),
+            Text('Feedback: ${s.feedback}',
+                style: const TextStyle(fontSize: 13)),
+          ],
+          for (final r in s.reviewReasons)
+            Padding(
+              padding: const EdgeInsets.only(top: 4),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Icon(Icons.flag_rounded,
+                      size: 14, color: AppColors.warning),
+                  const SizedBox(width: 6),
+                  Expanded(
+                      child: Text(r,
+                          style: const TextStyle(
+                              color: AppColors.warning, fontSize: 12))),
+                ],
+              ),
+            ),
+        ],
+        Material(
+          type: MaterialType.transparency,
+          child: CheckboxListTile(
+            contentPadding: EdgeInsets.zero,
+            dense: true,
+            controlAffinity: ListTileControlAffinity.leading,
+            value: approved,
+            onChanged: (v) => setState(
+                () => v == true ? _approved.add(q.id) : _approved.remove(q.id)),
+            title: Text(
+                s != null && s.needsReview && !approved
+                    ? 'Needs your review — check the answer, edit the marks if needed, then approve'
+                    : 'I have reviewed and approve this score',
+                style: const TextStyle(fontSize: 12.5)),
+          ),
         ),
       ],
     );
@@ -392,55 +474,94 @@ class _AiPaperGraderScreenState extends State<AiPaperGraderScreen> {
 
     setState(() {
       _suggestedMarks[q.id] = result;
-      _extractedText[q.id] = 'Entered manually by teacher.';
+      _extractedText.putIfAbsent(q.id, () => 'Entered manually by teacher.');
+      final previous = _suggestions[q.id];
+      if (previous != null) _suggestions[q.id] = previous.withMarks(result);
+      // Marks typed by the teacher are already their decision.
+      _approved.add(q.id);
     });
   }
 
-  Future<void> _pickAndGrade(QuizQuestion q) async {
-    final picker = ImagePicker();
+  /// Camera, gallery or PDF — all read as bytes, so this works on web too.
+  Future<void> _chooseSource(QuizQuestion q) async {
+    final choice = await showModalBottomSheet<String>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          ListTile(
+              leading: const Icon(Icons.camera_alt_rounded),
+              title: const Text('Take a photo'),
+              onTap: () => Navigator.pop(ctx, 'camera')),
+          ListTile(
+              leading: const Icon(Icons.image_rounded),
+              title: const Text('Choose an image'),
+              onTap: () => Navigator.pop(ctx, 'gallery')),
+          ListTile(
+              leading: const Icon(Icons.picture_as_pdf_rounded),
+              title: const Text('Upload a PDF or DOCX'),
+              onTap: () => Navigator.pop(ctx, 'file')),
+        ]),
+      ),
+    );
+    if (choice == null || !mounted) return;
     final session = context.read<SessionProvider>();
     session.suppressBackgroundLogout();
-    final XFile? img;
+    SourceFile? file;
     try {
-      img = await picker.pickImage(source: ImageSource.camera);
+      file = switch (choice) {
+        'camera' => await DocumentTextExtractor.pickImage(ImageSource.camera),
+        'gallery' => await DocumentTextExtractor.pickImage(ImageSource.gallery),
+        _ => await DocumentTextExtractor.pickDocument(includeImages: true),
+      };
     } finally {
       session.resumeBackgroundLogoutTracking();
     }
-    if (img == null) return;
-    if (!mounted) return;
+    if (file == null || !mounted) return;
+    await gradeFile(q, file);
+  }
 
+  /// OCR [file] and grade it against [q] (public for tests).
+  Future<void> gradeFile(QuizQuestion q, SourceFile file) async {
     setState(() => _isProcessing = true);
-
     try {
-      // 1. OCR (100% Offline via ML Kit)
-      final inputImage = InputImage.fromFile(File(img.path));
-      final recognizer = TextRecognizer();
-      final result = await recognizer.processImage(inputImage);
-      final rawText = result.text.toLowerCase();
-      await recognizer.close();
+      final doc = await _extractor.extract(file);
+      final answer = doc.text.trim();
+      if (answer.isEmpty) throw Exception("No text detected!");
 
-      if (rawText.trim().isEmpty) throw Exception("No text detected!");
-
-      // 2-3. TF-IDF weighted cosine-similarity scoring against the
-      // question's grading keywords, using this quiz's own gradable
-      // questions as the corpus for IDF weighting (100% offline, no
-      // training data — see TfIdfGrader).
-      final corpus = widget.quiz.questions
-          .where((question) => question.gradingKeywords.isNotEmpty)
-          .map((question) => question.gradingKeywords)
-          .toList();
-      final similarity = TfIdfGrader.score(
+      final key = (q.answerText ?? '').trim();
+      if (key.isEmpty && q.gradingKeywords.isEmpty) {
+        throw Exception('Add an answer key or grading keywords first.');
+      }
+      var suggestion = await _ai.grade(
+        question: q.text,
+        answerKey: key,
         keywords: q.gradingKeywords,
-        answerText: rawText,
-        corpusKeywordSets: corpus,
+        maxMarks: q.marks,
+        studentAnswer: answer,
       );
-      final suggested = q.marks * similarity;
+      final fallbackReason = suggestion == null ? _ai.lastFallbackReason : null;
+      suggestion ??= OfflineStudyTools.grade(
+        keywords: q.gradingKeywords,
+        answerKey: key,
+        maxMarks: q.marks,
+        studentAnswer: answer,
+        corpusKeywordSets: widget.quiz.questions
+            .where((question) => question.gradingKeywords.isNotEmpty)
+            .map((question) => question.gradingKeywords)
+            .toList(),
+      );
 
       if (!mounted) return;
       setState(() {
-        _suggestedMarks[q.id] = suggested;
-        _extractedText[q.id] = rawText;
+        _suggestedMarks[q.id] = suggestion!.suggestedMarks;
+        _extractedText[q.id] = answer;
+        _suggestions[q.id] = suggestion;
+        _approved.remove(q.id); // a new scan must be reviewed again
       });
+      if (fallbackReason != null) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+            content: Text('$fallbackReason Used offline keyword matching.')));
+      }
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context)
@@ -455,13 +576,46 @@ class _AiPaperGraderScreenState extends State<AiPaperGraderScreen> {
     return Padding(
       padding: const EdgeInsets.all(20),
       child: PrimaryButton(
-        label: "APPROVE & SAVE MARKS",
+        label: _allApproved
+            ? "PUBLISH APPROVED MARKS"
+            : "APPROVE EVERY SCORE TO PUBLISH",
         icon: Icons.check_circle_rounded,
         loading: _isProcessing,
-        onPressed:
-            (_suggestedMarks.isEmpty || _isProcessing) ? null : _saveTotalMarks,
+        onPressed: (_suggestedMarks.isEmpty || _isProcessing || !_allApproved)
+            ? null
+            : _confirmAndSave,
       ),
     );
+  }
+
+  /// Teacher confirmation before results reach the student and parents.
+  Future<void> _confirmAndSave() async {
+    final gradable = _questions
+        .where(
+            (q) => q.type == QuestionType.short || q.type == QuestionType.long)
+        .length;
+    final obtained = _suggestedMarks.values.fold<double>(0, (a, b) => a + b);
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: context.appColors.surface,
+        title: const Text('Publish marks?'),
+        content: Text(
+            '$_selectedStudentName: ${obtained.toStringAsFixed(1)} / ${widget.quiz.totalMarks} '
+            'from ${_suggestedMarks.length} of $gradable written questions.'
+            '${_suggestedMarks.length < gradable ? '\nUngraded questions count as 0.' : ''}'
+            '\n\nThe student and parents will see this result.'),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('CANCEL')),
+          ElevatedButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('PUBLISH')),
+        ],
+      ),
+    );
+    if (ok == true && mounted) await _saveTotalMarks();
   }
 
   Future<void> _saveTotalMarks() async {
@@ -495,17 +649,20 @@ class _AiPaperGraderScreenState extends State<AiPaperGraderScreen> {
 
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-            content: Text("Paper graded and saved!"),
+            content: Text("Marks published."),
             backgroundColor: AppColors.success));
         setState(() {
           _selectedStudentId = null;
           _suggestedMarks.clear();
+          _extractedText.clear();
+          _suggestions.clear();
+          _approved.clear();
         });
       }
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-            content: Text("Firebase Error: $e"),
+            content: Text("Could not save marks: $e"),
             backgroundColor: AppColors.danger));
       }
     } finally {
@@ -528,4 +685,8 @@ class _AiPaperGraderScreenState extends State<AiPaperGraderScreen> {
       ),
     );
   }
+}
+
+extension on String {
+  String ifEmpty(String fallback) => trim().isEmpty ? fallback : this;
 }

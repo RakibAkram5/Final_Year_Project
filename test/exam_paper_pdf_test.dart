@@ -96,4 +96,38 @@ void main() {
     final paper = await PdfGeneratorService.renderStudentPaper(legacy, academy);
     expect(isPdf(paper), isTrue);
   });
+
+  test('renders an Urdu paper right-to-left with the embedded Naskh font',
+      () async {
+    final quiz = ExamPaperGenerator()
+        .generate(
+          const ExamConfig(
+            title: 'ماہانہ ٹیسٹ',
+            subject: 'اردو',
+            classLabel: '9th',
+            language: 'ur',
+            mcqCount: 0,
+            shortGroups: [
+              ShortGroupConfig(partsCount: 2, attemptCount: 2, marksPerPart: 2),
+            ],
+            longCount: 1,
+            longAttempt: 1,
+            marksPerLong: 5,
+            sourceText:
+                'پاکستان ایک خوبصورت ملک ہے۔ اس کا دارالحکومت اسلام آباد ہے۔ '
+                'لاہور ایک تاریخی شہر ہے جو اپنی ثقافت کے لیے مشہور ہے۔ '
+                'کراچی پاکستان کا سب سے بڑا شہر اور بندرگاہ ہے۔',
+          ),
+          academyId: 'acad-1',
+          classId: 'class-1',
+          createdByUid: 't',
+          createdByName: 'T',
+        )
+        .quiz!;
+    expect(quiz.language, 'ur');
+    final paper = await PdfGeneratorService.renderStudentPaper(quiz, academy);
+    expect(isPdf(paper), isTrue);
+    // The Urdu-capable font must be embedded, otherwise the glyphs are blank.
+    expect(String.fromCharCodes(paper).contains('NotoNaskhArabic'), isTrue);
+  });
 }
